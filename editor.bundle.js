@@ -1745,16 +1745,14 @@
                     for (let _fz = n; _fz <= a; _fz += _step)
                         _anchors.push([_fx, _fy, _fz]);
            
+            // Fill never deletes anything: a spot where the part would overlap a
+            // block that is already there (or one this fill just placed) is skipped.
+            let _skipped = 0;
             for (const [_fx, _fy, _fz] of _anchors) {
-                _partTiles.forEach((_tx, _ty, _tz) => {
-                    const _del = get(this, editor_track, "f").deletePartsAt(_fx + _tx, _fy + _ty, _fz + _tz);
-                    for (const _p of _del) {
-                        if (!_removed.some(_r => _r.id === _p.id && _r.x === _p.x && _r.y === _p.y && _r.z === _p.z))
-                            _removed.push({id:_p.id,x:_p.x,y:_p.y,z:_p.z,rotation:_p.rotation,rotationAxis:_p.rotationAxis,color:_p.color,checkpointOrder:_p.checkpointOrder,startOrder:_p.startOrder});
-                    }
-                });
-            }
-            for (const [_fx, _fy, _fz] of _anchors) {
+                if (_partTiles.some((_tx, _ty, _tz) => get(this, editor_track, "f").getPartsAt(_fx + _tx, _fy + _ty, _fz + _tz).length > 0)) {
+                    _skipped++;
+                    continue;
+                }
                 let _so = null;
                 null != get(this, editor_partRegistry, "f").getPart(_entry.id).configuration.startOffset && (_so = get(this, editor_track, "f").getNextStartOrder());
                 let _co = null;
@@ -1768,7 +1766,7 @@
             get(this, editor_redoButton, "f").disabled = !0);
             get(this, Ft, "m", playEditSound).call(this);
             get(this, Ft, "m", refreshTrackAfterEdit).call(this);
-            get(this, Ft, "m", showToast).call(this, "Filled " + _added.length + " parts", !0);
+            get(this, Ft, "m", showToast).call(this, "Filled " + _added.length + " parts" + (_skipped > 0 ? " (skipped " + _skipped + (_skipped == 1 ? " spot that was" : " spots that were") + " already taken)" : ""), !0);
         }
         ,
         activatePaste = function() {
@@ -2844,7 +2842,14 @@
                     get(this, Ft, "m", testTrack).call(this)
                 }
                 )),
-                b.appendChild(x);
+                b.appendChild(x), window.__misoOptimizer && window.__misoOptimizer.editor(b, {
+                    track: () => get(this, editor_track, "f"),
+                    click: () => get(this, editor_audioManager, "f").playUIClick(),
+                    confirm: (t, c, o, f) => { get(this, editor_containerElement, "f").inert = !0, get(this, editor_dialogManager, "f").showConfirm(t, c, o, () => { get(this, editor_containerElement, "f").inert = !1 }, () => { get(this, editor_containerElement, "f").inert = !1, f() }) },
+                    message: (t, g) => get(this, Ft, "m", showToast).call(this, t, g),
+                    // The same steps as the editor's own box delete: undo entry, sound, refresh.
+                    commit: r => { r.length > 0 && (get(this, editor_undoStack, "f").push({ removed: r, added: [] }), get(this, editor_redoStack, "f").length = 0, get(this, editor_undoButton, "f").disabled = 0 == get(this, editor_undoStack, "f").length, get(this, editor_redoButton, "f").disabled = 0 == get(this, editor_redoStack, "f").length), get(this, Ft, "m", playEditSound).call(this), get(this, Ft, "m", refreshTrackAfterEdit).call(this) }
+                });
                 const y = document.createElement("button");
                 y.className = "button",
                 y.innerHTML = '<img class="button-icon" src="images/random.svg"> ',
@@ -2854,7 +2859,7 @@
                     const generateRandomTrack = () => {
                         !function(t) {
                             let e;
-                            t.clear();
+                            window.__misoOptimizer && window.__misoOptimizer.reset(), t.clear();
                             do {
                                 let n = 0
                                   , i = 0
@@ -3195,7 +3200,7 @@
                     set(this, editor_loadingScreen, new LoadingScreenUI(!0), "f"),
                     n().then((e => {
                         const n = get(this, editor_track, "f").environment;
-                        get(this, editor_track, "f").loadTrackData(e),
+                        window.__misoOptimizer && window.__misoOptimizer.reset(), get(this, editor_track, "f").loadTrackData(e),
                         get(this, editor_track, "f").environment != n && get(this, Ft, "m", refreshAllThumbnails).call(this),
                         get(this, Ft, "m", refreshTrackAfterEdit).call(this),
                         set(this, editor_isCopyMode, !1, "f"),
@@ -4185,14 +4190,14 @@
                 set(this, scene_renderer, h, "f"),
                 set(this, scene_editor, new TrackEditor(a,r,h,c,t,e,n,d,g,f,p,u,l,m), "f"),
                 get(this, scene_editor, "f").enable(),
-                get(this, scene_track, "f").clear(),
+                window.__misoOptimizer && window.__misoOptimizer.reset(), get(this, scene_track, "f").clear(),
                 get(this, scene_track, "f").setPart(0, 0, 0, Part.Start, 0, TrackPartRotationAxis.YPositive, TrackPartColorId.Default, null, 0),
                 get(this, scene_track, "f").generateMeshes(),
                 h.setCamera(get(this, scene_editor, "f").camera),
                 get(this, scene_editor, "f").setTestCallback(( () => {
                     get(this, scene_editor, "f").disable();
                     const t = get(this, scene_editor, "f").getTrackMetadata();
-                    v(t, get(this, scene_track, "f").getTrackData(), ( () => {
+                    window.__misoOptimizer && window.__misoOptimizer.testStart(get(this, scene_track, "f").getTrackData()), v(t, get(this, scene_track, "f").getTrackData(), ( () => {window.__misoOptimizer && window.__misoOptimizer.testEnd();
                         get(this, scene_editor, "f").enable(),
                         h.setCamera(get(this, scene_editor, "f").camera)
                     }

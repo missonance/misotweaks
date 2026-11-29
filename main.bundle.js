@@ -495,6 +495,424 @@ window.polytrackModConfiguration = {
         if (localStorage.getItem("_bloomEnabled") === "true") _applyBloomSetting(true);
     } catch (e) {}
     _applyVibrantStrength();
+    // Track optimizer: the one from cwcinc's PolyEditor (0.5.0 era), ported on
+    // its own, without the rest of PolyEditor.
+    //
+    // As in PolyEditor, it stays hidden until a run finishes in exactly 4.000 s
+    // (on any map). Then the editor gets its Optimize and Forget buttons until
+    // the tab is reloaded.
+    //
+    // How it works (same idea as the original, but checked afterwards):
+    //   - While you test-drive a track from the editor, every 50 ms of driving the
+    //     camera you just saw is written down. Nothing extra is drawn, so driving
+    //     is as smooth as without the optimizer. Every test drive is kept.
+    //   - The editor's Optimize button then draws the track from every recorded
+    //     view, off screen, with each block in a colour of its own, many views per
+    //     picture. Reading the pictures back tells which blocks any drive saw, and
+    //     the blocks no drive saw are deleted.
+    //
+    // Differences from the original:
+    //   - Start, finish and checkpoint blocks are always kept.
+    //   - Only blocks that were on the track during a test drive can be deleted,
+    //     so blocks placed after the last test drive are kept.
+    //   - Optimize goes on the editor's undo list and marks the track unsaved.
+    //   - Recorded drives are forgotten when another track is loaded or
+    //     generated, or with the second button.
+    //   - The check happens at Optimize, against the track as it is then.
+    //
+    // The game calls into window.__misoOptimizer (car update, renderer, block
+    // meshes, finish, and the editor's top bar and test drives).
+    (() => {
+      'use strict';
+      if (window.__misoOptimizer) return;
+
+      const LAYER = 31; // block meshes are put on this camera layer as well
+      const EVERY = 50; // ms of driving between recorded views (the original's CULL_RATE_MS)
+      let maxTileH = 720; // views are checked at most this many pixels high
+      let maxTarget = 4096; // side of the off-screen picture that holds many views
+
+      // One recorded view: camera matrixWorld (16), projectionMatrix (16), and the
+      // size of the picture the player saw (2).
+      const views = [];
+      const viewKeys = new Set(); // near-identical views are kept once
+      const tested = new Set(); // keys of blocks that were on the track while driving
+      const special = new Set(); // part ids of start, finish and checkpoint blocks
+      let runs = 0;
+      let THREE = null;
+      let testing = false;
+      let due = false;
+      let lastFrames = null;
+      let checking = false;
+      let broken = false;
+      let lastGl = null, lastScene = null, lastCamera = null;
+      let buttons = null;
+      let unlocked = false; // a run finished in exactly 4.000 s since the tab was loaded
+      let editorApi = null;
+      const stats = { views: 0, ms: 0 };
+
+      const key = (id, x, y, z, rotation, axis, color) => id + ',' + x + ',' + y + ',' + z + ',' + rotation + ',' + axis + ',' + color;
+      // 0.6.3 keeps a block's part type in trackPartData, 0.6.0 (MisoTweaks) in type.
+      const config = (p) => (p.trackPartData || p.type).configuration;
+      const partKey = (p) => key(config(p).id, p.x, p.y, p.z, p.rotation, p.rotationAxis, p.color);
+
+      const VERTEX = `
+        uniform int ptBase;
+        flat varying vec3 ptColor;
+        void main() {
+          int id = ptBase + gl_InstanceID;
+          ptColor = vec3(float(id & 255), float((id >> 8) & 255), float((id >> 16) & 255)) / 255.0;
+          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+        }`;
+      const FRAGMENT = `
+        flat varying vec3 ptColor;
+        void main() {
+          gl_FragColor = vec4(ptColor, 1.0);
+        }`;
+
+      function fail(err) {
+        broken = true;
+        console.error('Optimizer: stopped:', err);
+      }
+
+      // Remembers which part types are start, finish or checkpoint blocks.
+      function noteSpecial(parts) {
+        const c = parts[0] && config(parts[0]);
+        if (c && (c.detector != null || c.startOffset != null)) special.add(c.id);
+      }
+
+      function blockMeshes(scene) {
+        const list = [];
+        scene.traverse((o) => {
+          if (o.isInstancedMesh && o.userData.ptOptParts && o.count > 0) list.push(o);
+        });
+        return list;
+      }
+
+      // While driving: only the camera is written down (no drawing, no read-back).
+      // Views within half a metre and about 2 degrees of one already kept are
+      // skipped, so many runs along the same line cost little more than one.
+      function record(gl, camera) {
+        const m = camera.matrixWorld.elements, p = camera.projectionMatrix.elements;
+        const canvas = gl.domElement;
+        const q = (v, s) => Math.round(v * s);
+        const k = [q(m[12], 2), q(m[13], 2), q(m[14], 2), q(m[8], 30), q(m[9], 30), q(m[10], 30),
+          q(m[4], 10), q(m[5], 10), q(m[6], 10), q(p[0], 20), q(p[5], 20), canvas.width, canvas.height].join(',');
+        if (viewKeys.has(k)) return;
+        viewKeys.add(k);
+        const v = new Float32Array(34);
+        v.set(m, 0);
+        v.set(p, 16);
+        v[32] = canvas.width;
+        v[33] = canvas.height;
+        views.push(v);
+      }
+
+      let progressEl = null;
+      function progress(text) {
+        if (text == null) { if (progressEl) progressEl.remove(); progressEl = null; return; }
+        if (!progressEl) {
+          progressEl = document.createElement('div');
+          progressEl.style.cssText = 'position:fixed;left:50%;top:84px;transform:translateX(-50%);z-index:100000;padding:8px 18px;'
+            + 'background:rgba(20,28,60,0.9);color:#fff;font:20px forced_square, sans-serif;pointer-events:none;white-space:nowrap';
+          document.body.appendChild(progressEl);
+        }
+        progressEl.textContent = text;
+      }
+
+      // At Optimize: draws the current blocks in id colours from every recorded
+      // view, many views side by side in one off-screen picture, and reads each
+      // picture back. Returns the keys of the blocks that showed up.
+      async function check() {
+        const gl = lastGl, scene = lastScene;
+        if (!gl || !scene || !lastCamera || !THREE) throw new Error('the game has not drawn a frame yet');
+        const t0 = performance.now();
+        const meshes = blockMeshes(scene);
+        // Never delete anything when the blocks cannot be seen at all (for example if
+        // a userscript changed how the track is drawn and the blocks lost their tags).
+        if (meshes.length === 0) throw new Error('could not find the blocks of the track, so nothing was deleted');
+        const owners = [null]; // id -> block (0 is the background)
+        const mats = new Map();
+        for (const m of meshes) {
+          const parts = m.userData.ptOptParts;
+          noteSpecial(parts);
+          const mat = new THREE.ShaderMaterial({ uniforms: { ptBase: { value: owners.length } }, vertexShader: VERTEX, fragmentShader: FRAGMENT, toneMapped: false, fog: false, lights: false });
+          mat.side = Array.isArray(m.material) ? m.material[0].side : m.material.side;
+          mats.set(m, mat);
+          for (let i = 0; i < m.count; i++) owners.push(parts[i]);
+        }
+        if (owners.length >= 1 << 24) throw new Error('too many blocks');
+        const hit = new Uint8Array(owners.length);
+
+        const cam = lastCamera.clone();
+        cam.matrixAutoUpdate = false;
+        cam.matrixWorldAutoUpdate = false;
+        cam.layers.set(LAYER);
+
+        // Views of the same picture size share a batch layout.
+        const groups = new Map();
+        for (const v of views) {
+          const th = Math.min(v[33], maxTileH), tw = Math.max(1, Math.round(v[32] * th / v[33]));
+          const g = tw + 'x' + th;
+          if (!groups.has(g)) groups.set(g, { tw, th, list: [] });
+          groups.get(g).list.push(v);
+        }
+        const side = Math.min(maxTarget, gl.capabilities.maxTextureSize || maxTarget);
+        let target = null, pixels = null, done = 0;
+        const clearColor = new THREE.Color();
+        try {
+          for (const { tw, th, list } of groups.values()) {
+            const cols = Math.max(1, Math.floor(side / tw)), rows = Math.max(1, Math.floor(side / th));
+            for (let start = 0; start < list.length; start += cols * rows) {
+              const batch = list.slice(start, start + cols * rows);
+              const W = Math.min(batch.length, cols) * tw, H = Math.ceil(batch.length / cols) * th;
+              if (!target || target.width !== W || target.height !== H) {
+                if (target) target.dispose();
+                target = new THREE.WebGLRenderTarget(W, H, { depthBuffer: true });
+              }
+              if (!pixels || pixels.length < W * H * 4) pixels = new Uint8Array(Math.max(W * H, side * side) * 4);
+              for (const m of meshes) if (!m.parent) throw new Error('the track changed while it was being checked; press Optimize again');
+
+              // Draw the whole batch at once, so the game's own frames never see the id colours.
+              const saved = meshes.map((m) => m.material);
+              const background = scene.background, override = scene.overrideMaterial;
+              const before = gl.getRenderTarget();
+              const autoUpdate = gl.shadowMap.autoUpdate, needsUpdate = gl.shadowMap.needsUpdate;
+              const autoClear = gl.autoClear;
+              gl.getClearColor(clearColor);
+              const clearAlpha = gl.getClearAlpha();
+              try {
+                meshes.forEach((m) => { m.material = mats.get(m); });
+                scene.background = null;
+                scene.overrideMaterial = null;
+                gl.shadowMap.autoUpdate = false;
+                gl.shadowMap.needsUpdate = false;
+                gl.autoClear = false; // otherwise every view would wipe the ones before it
+                target.viewport.set(0, 0, W, H);
+                target.scissorTest = false;
+                gl.setRenderTarget(target);
+                gl.setClearColor(0x000000, 1);
+                gl.clear(true, true, true);
+                batch.forEach((v, i) => {
+                  target.viewport.set((i % cols) * tw, Math.floor(i / cols) * th, tw, th);
+                  gl.setRenderTarget(target);
+                  cam.matrixWorld.fromArray(v, 0);
+                  cam.matrixWorldInverse.copy(cam.matrixWorld).invert();
+                  cam.projectionMatrix.fromArray(v, 16);
+                  cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+                  gl.render(scene, cam);
+                });
+              } finally {
+                gl.setRenderTarget(before);
+                gl.autoClear = autoClear;
+                gl.setClearColor(clearColor, clearAlpha);
+                gl.shadowMap.autoUpdate = autoUpdate;
+                gl.shadowMap.needsUpdate = needsUpdate;
+                scene.overrideMaterial = override;
+                scene.background = background;
+                meshes.forEach((m, i) => { m.material = saved[i]; });
+              }
+
+              const buf = pixels.subarray(0, W * H * 4);
+              if (typeof gl.readRenderTargetPixelsAsync === 'function') await gl.readRenderTargetPixelsAsync(target, 0, 0, W, H, buf);
+              else gl.readRenderTargetPixels(target, 0, 0, W, H, buf);
+              const words = new Uint32Array(buf.buffer, buf.byteOffset, W * H);
+              for (let i = 0; i < words.length; i++) {
+                const id = words[i] & 0xffffff; // little-endian: red is the low byte
+                if (id !== 0 && id < owners.length) hit[id] = 1;
+              }
+              done += batch.length;
+              progress('Optimizer: checking your test drives... ' + Math.floor(100 * done / views.length) + '%');
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          }
+        } finally {
+          if (target) target.dispose();
+          for (const mat of mats.values()) mat.dispose();
+          progress(null);
+        }
+        const seen = new Set();
+        for (let id = 1; id < owners.length; id++) if (hit[id]) seen.add(partKey(owners[id]));
+        stats.views = views.length;
+        stats.ms = performance.now() - t0;
+        return seen;
+      }
+
+      function updateButtons() {
+        if (!buttons) return;
+        buttons.optimize.style.display = unlocked ? '' : 'none';
+        buttons.forget.style.display = unlocked ? '' : 'none';
+        buttons.optimize.title = runs
+          ? runs + ' test drive' + (runs === 1 ? '' : 's') + ' recorded (' + views.length + ' views). Optimize deletes the blocks you never saw.'
+          : 'Test-drive the track first: Optimize keeps only the blocks you see while driving.';
+        buttons.forget.disabled = runs === 0 && tested.size === 0;
+      }
+
+      function forget() {
+        views.length = 0;
+        viewKeys.clear();
+        tested.clear();
+        runs = 0;
+        updateButtons();
+      }
+
+      // The editor's Optimize: checks the recorded drives, then rebuilds the track
+      // without the blocks none of them saw.
+      async function optimize(api, ask = true) {
+        if (checking) return;
+        if (tested.size === 0 || views.length === 0) {
+          api.message('Test-drive the track first: Optimize keeps only the blocks you see while driving.', false);
+          return;
+        }
+        checking = true;
+        let seen;
+        try {
+          progress('Optimizer: checking your test drives... 0%');
+          seen = await check();
+        } catch (e) {
+          console.error('Optimizer:', e);
+          api.message('Optimizer: ' + (e && e.message ? e.message : e), false);
+          return;
+        } finally {
+          checking = false;
+        }
+        const track = api.track();
+        const data = track.getTrackData();
+        const keep = [];
+        const removed = [];
+        let total = 0, inTests = 0, seenNow = 0;
+        data.forEachPart((x, y, z, id, rotation, axis, color, checkpointOrder, startOrder) => {
+          total++;
+          const k = key(id, x, y, z, rotation, axis, color);
+          const part = { id, x, y, z, rotation, rotationAxis: axis, color, checkpointOrder, startOrder };
+          if (tested.has(k)) inTests++;
+          if (tested.has(k) && seen.has(k)) seenNow++;
+          if (tested.has(k) && !seen.has(k) && !special.has(id) && checkpointOrder == null && startOrder == null) removed.push(part);
+          else keep.push(part);
+        });
+        const drives = runs + ' test drive' + (runs === 1 ? '' : 's');
+        if (removed.length === 0) {
+          api.message('Nothing to delete: your ' + drives + ' saw every block.', true);
+          return;
+        }
+        const text = 'Optimize track\n\n'
+          + 'Your ' + drives + ' saw ' + seenNow + ' of the ' + inTests + ' blocks on the track. '
+          + 'Delete the ' + removed.length + ' blocks none of them saw?\n\n'
+          + 'Start, finish and checkpoint blocks are always kept'
+          + (total > inTests ? ', and so are the ' + (total - inTests) + ' blocks placed since your last test drive' : '')
+          + '. Undo brings the blocks back.';
+        const apply = () => {
+          const fresh = new data.constructor(data.environment, data.sunDirection);
+          for (const p of keep) fresh.addPart(p.x, p.y, p.z, p.id, p.rotation, p.rotationAxis, p.color, p.checkpointOrder, p.startOrder);
+          track.loadTrackData(fresh);
+          api.commit(removed);
+          api.message('Deleted ' + removed.length + ' unseen blocks (' + (total - removed.length) + ' left).', true);
+          console.info('Optimizer: deleted ' + removed.length + ' of ' + total + ' blocks; checked '
+            + stats.views + ' views from ' + drives + ' in ' + (stats.ms / 1000).toFixed(1) + ' s');
+        };
+        if (ask) api.confirm(text, 'Cancel', 'Delete ' + removed.length + ' blocks', apply);
+        else apply();
+      }
+
+      function button(icon, label, title) {
+        const b = document.createElement('button');
+        b.className = 'button';
+        b.innerHTML = '<img class="button-icon" src="images/' + icon + '"> ';
+        if (label) b.append(document.createTextNode(label));
+        b.title = title;
+        return b;
+      }
+
+      window.__misoOptimizer = {
+        // A run finished in exactly 4.000 s: the optimizer shows up in the editor
+        // and stays until the tab is reloaded.
+        finished(numberOfFrames) {
+          if (unlocked || numberOfFrames !== 4000) return;
+          unlocked = true;
+          console.info('Optimizer enabled!');
+          updateButtons();
+        },
+        get unlocked() { return unlocked; },
+        // The game's three.js classes: { ShaderMaterial, WebGLRenderTarget, Color }.
+        three(t) {
+          if (THREE || broken) return;
+          try {
+            if (!new t.ShaderMaterial({}).isShaderMaterial || !new t.WebGLRenderTarget(1, 1).isWebGLRenderTarget || !new t.Color().isColor) throw new Error('three.js classes not found');
+            THREE = t;
+          } catch (e) { fail(e); }
+        },
+        // Every car update: during a test drive, record the view every 50 ms of driving.
+        car(car, frames) {
+          if (!testing) return;
+          if (lastFrames == null || frames < lastFrames || frames - lastFrames >= EVERY) {
+            lastFrames = frames;
+            due = true;
+          }
+        },
+        // After the game has drawn a frame.
+        rendered(gl, scene, camera) {
+          lastGl = gl;
+          lastScene = scene;
+          lastCamera = camera;
+          if (!due || !testing || broken) return;
+          due = false;
+          try { record(gl, camera); } catch (e) { fail(e); }
+        },
+        testStart(data) {
+          data.forEachPart((x, y, z, id, rotation, axis, color) => tested.add(key(id, x, y, z, rotation, axis, color)));
+          runs++;
+          testing = true;
+          lastFrames = null;
+          due = false;
+        },
+        testEnd() {
+          testing = false;
+          due = false;
+          updateButtons();
+        },
+        // A new editor, or another track loaded or generated in it.
+        reset: forget,
+        // The editor's top bar: adds the Optimize and Forget buttons after Test.
+        editor(bar, api) {
+          const optimizeButton = button('erase.svg', 'Optimize', '');
+          optimizeButton.addEventListener('click', () => {
+            api.click();
+            optimize(api);
+          });
+          const forgetButton = button('reset.svg', '', 'Forget the recorded test drives');
+          forgetButton.addEventListener('click', () => {
+            api.click();
+            forget();
+            api.message('Optimizer: recorded test drives forgotten.', true);
+          });
+          bar.appendChild(optimizeButton);
+          bar.appendChild(forgetButton);
+          buttons = { optimize: optimizeButton, forget: forgetButton };
+          editorApi = api;
+          updateButtons();
+        },
+        get runs() { return runs; },
+        get views() { return views.length; },
+        get tested() { return tested.size; },
+        stats,
+        // For checking from the console: the editor's track and buttons, and
+        // Optimize without the confirm box.
+        debug: {
+          editor: () => editorApi,
+          optimizeNow: () => optimize(editorApi, false),
+          check,
+          get tileHeight() { return maxTileH; },
+          set tileHeight(v) { maxTileH = v; },
+          get targetSize() { return maxTarget; },
+          set targetSize(v) { maxTarget = v; },
+          // Adds copies of the recorded views (to time a check of many drives).
+          duplicateViews(n) { const base = views.slice(); for (let i = 0; i < n; i++) views.push(...base); },
+        },
+      };
+      // The MisoTweaks Performance userscript draws the blocks itself and tags them
+      // for the optimizer only when window.__ptOpt exists (the old optimizer
+      // userscript's name). Answer to that name too, unless that script took it.
+      if (!window.__ptOpt) window.__ptOpt = window.__misoOptimizer;
+    })();
     let frameClass;
     let recordingClass;
     let watchClipFunction = () => {};
@@ -522,6 +940,21 @@ window.polytrackModConfiguration = {
     function setClipKeyBind(code) {
         try {
             localStorage.setItem(CLIP_KEYBIND_STORAGE_KEY, code);
+        } catch (e) {}
+    }
+    // Key that opens the clips menu anywhere (main menu, races, replays, editor).
+    const CLIPS_MENU_KEYBIND_STORAGE_KEY = "_clipsMenuKeyBind";
+    const DEFAULT_CLIPS_MENU_KEYBIND = "KeyV";
+    function getClipsMenuKeyBind() {
+        try {
+            return localStorage.getItem(CLIPS_MENU_KEYBIND_STORAGE_KEY) || DEFAULT_CLIPS_MENU_KEYBIND;
+        } catch (e) {
+            return DEFAULT_CLIPS_MENU_KEYBIND;
+        }
+    }
+    function setClipsMenuKeyBind(code) {
+        try {
+            localStorage.setItem(CLIPS_MENU_KEYBIND_STORAGE_KEY, code);
         } catch (e) {}
     }
     const AUTO_CLIP_PB_STORAGE_KEY = "_autoClipOnPersonalBest";
@@ -583,45 +1016,71 @@ window.polytrackModConfiguration = {
         if (Array.isArray(clip.recordingBytes)) return new Uint8Array(clip.recordingBytes);
         return new Uint8Array(0);
     }
-    function getAllClips() {
+    function _isUsableClip(c) {
+        return c && typeof c === "object" && c.id && c.recordingBytes != null && Number.isFinite(c.frames);
+    }
+    // Everything stored under miso_clips, also entries the menu cannot use
+    // (they are written back unchanged, never dropped). null if the stored
+    // text cannot be read: then nothing is written, so nothing is lost.
+    function _readStoredClips() {
+        let raw;
         try {
-            const raw = localStorage.getItem(CLIPS_STORAGE_KEY);
-            if (!raw) return [];
-            const parsed = JSON.parse(raw);
-            if (!Array.isArray(parsed)) return [];
-            return parsed.filter(c => c && typeof c === "object" && c.id && c.recordingBytes != null && Number.isFinite(c.frames));
+            raw = localStorage.getItem(CLIPS_STORAGE_KEY);
         } catch (e) {
             console.error("Failed to load clips", e);
-            return [];
+            return null;
         }
-    }
-    function saveAllClips(clips) {
+        if (!raw) return [];
         try {
-            localStorage.setItem(CLIPS_STORAGE_KEY, JSON.stringify(clips));
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed;
+        } catch (e) {}
+        console.error("Clips: the saved clips could not be read, so they are left untouched.");
+        return null;
+    }
+    function _writeStoredClips(list) {
+        try {
+            localStorage.setItem(CLIPS_STORAGE_KEY, JSON.stringify(list));
             return true;
         } catch (e) {
             console.error("Failed to save clips", e);
             return false;
         }
     }
+    function getAllClips() {
+        return (_readStoredClips() || []).filter(_isUsableClip);
+    }
+    // Replaces the stored clips with exactly this list (kept for other code;
+    // the functions below change only the clips they are about).
+    function saveAllClips(clips) {
+        return _writeStoredClips(clips);
+    }
     function localAddClip(clip) {
-        const clips = getAllClips();
+        const stored = _readStoredClips();
+        if (!stored) return false;
         let id = clip.id;
-        const ids = new Set(clips.map(c => c.id));
+        const ids = new Set(stored.map(c => c && c.id));
         while (ids.has(id)) id = id + "_1";
         clip.id = id;
-        clips.push(clip);
-        return saveAllClips(clips);
+        stored.push(clip);
+        return _writeStoredClips(stored);
+    }
+    // Deletes the usable clips with these ids; everything else stays as it is.
+    function localDeleteClips(ids) {
+        const stored = _readStoredClips();
+        if (!stored) return false;
+        return _writeStoredClips(stored.filter(c => !(_isUsableClip(c) && ids.has(c.id))));
     }
     function localDeleteClip(id) {
-        return saveAllClips(getAllClips().filter(c => c.id !== id));
+        return localDeleteClips(new Set([ id ]));
     }
     function localRenameClip(id, newName) {
-        const clips = getAllClips();
-        const clip = clips.find(c => c.id === id);
+        const stored = _readStoredClips();
+        if (!stored) return false;
+        const clip = stored.find(c => _isUsableClip(c) && c.id === id);
         if (!clip) return false;
         clip.name = newName;
-        return saveAllClips(clips);
+        return _writeStoredClips(stored);
     }
     function toClipExport(clip) {
         const pako = window.__clipPako?.Ay ?? window.__clipPako;
@@ -846,7 +1305,8 @@ window.polytrackModConfiguration = {
         _playClipsNow(clips);
     }
     function framesToTime(frames) {
-        var ms = Math.round(frames * 1e3 / 60);
+        // A clip's frames are the game's time units: milliseconds.
+        var ms = Math.round(frames);
         var min = Math.floor(ms / 6e4);
         var sec = Math.floor(ms % 6e4 / 1e3);
         var msec = ms % 1e3;
@@ -899,50 +1359,565 @@ window.polytrackModConfiguration = {
         ta.focus();
         if (!inputCallback) ta.select();
     }
-    function createClipsMenu(onClose) {
-        injectClipCSS();
-        var ui = document.getElementById("ui");
-        var background = document.createElement("div");
-        background.className = "clip-menu-bg";
-        var headText = document.createElement("h2");
-        headText.textContent = "Your Clips:";
-        var container = document.createElement("div");
-        container.className = "clip-menu-container";
-        var clipData = getAllClips();
-        var backButton = document.createElement("button");
-        backButton.className = "button back";
-        backButton.innerHTML = '<img class="button-icon" src="images/back.svg"> ';
-        backButton.append("Back");
-        backButton.addEventListener("click", function() {
-            background.remove();
-            if (onClose) onClose();
+    // ------------------------------------------------------------ clips menu
+    // Clips are grouped into one folder per map. Only the rows on screen exist
+    // (a virtual list), map names come from one lookup table, and the clips
+    // are parsed once and reused while the stored text has not changed, so
+    // the menu opens quickly with thousands of clips. It opens from the Clips
+    // button on the main menu, or anywhere with the "Open clips menu" key (V).
+    const CLIP_SORT_STORAGE_KEY = "_clipsMenuSort";
+    const CLIP_SORTS = [ "oldest", "newest", "fastest" ];
+    const CLIP_SORT_LABELS = {
+        oldest: "Oldest",
+        newest: "Newest",
+        fastest: "Fastest"
+    };
+    // Maps that are gone or were replaced: their clips keep a readable folder name.
+    const OLD_TRACK_NAMES = new Map([ [ "b3ebc0effd774ddfb625debd8deee79ddebb2769dadcd362f22f767485dc31cb", "Natsu (old version)" ], [ "cad05ca9fb4b1d15b35dc752c3df26d8de422639f65e1041c018b841f641a21a", "Dinruth (removed)" ], [ "5aafb733c264d51b09beedc7bd7eabb5e65bdded338980fcb14ae5ce36955572", "Asguardia (removed)" ] ]);
+    let _clipCache = null; // { raw, clips }
+    function _menuClips() {
+        let raw = null;
+        try {
+            raw = localStorage.getItem(CLIPS_STORAGE_KEY);
+        } catch (e) {}
+        if (_clipCache && _clipCache.raw === raw) return _clipCache.clips;
+        _clipCache = {
+            raw: raw,
+            clips: getAllClips()
+        };
+        return _clipCache.clips;
+    }
+    let _trackNameTable = null;
+    const _trackListRefreshedFor = new Set;
+    function _trackNames(doRefresh) {
+        let list = [];
+        try {
+            list = window.__misoTrackList && window.__misoTrackList(doRefresh) || [];
+        } catch (e) {
+            list = [];
+        }
+        if (!doRefresh && _trackNameTable && _trackNameTable.list === list && _trackNameTable.length === list.length) return _trackNameTable.map;
+        const map = new Map;
+        for (const entry of list) {
+            const name = entry && entry.trackMetadata && entry.trackMetadata.name;
+            if (entry && entry.trackId && name) map.set(entry.trackId, name);
+        }
+        _trackNameTable = {
+            list: list,
+            length: list.length,
+            map: map
+        };
+        return map;
+    }
+    function _injectClipsMenuCSS() {
+        if (document.getElementById("_miso-clips-menu-css")) return;
+        const style = document.createElement("style");
+        style.id = "_miso-clips-menu-css";
+        style.textContent = [ ".mcm-backdrop{position:fixed;inset:0;z-index:9000;background:rgba(10,12,24,0.55);pointer-events:auto;}", ".mcm-panel{position:absolute;left:50%;top:100px;transform:translateX(-50%);width:min(750px,calc(100% - 24px));height:calc(100% - 200px);min-height:320px;display:flex;flex-direction:column;box-sizing:border-box;background-color:var(--surface-color);color:var(--text-color);pointer-events:auto;}", ".mcm-panel>h2,.mcm-panel>.mcm-toolbar,.mcm-panel>.clip-menu-wrapper{flex-shrink:0;}", ".mcm-panel>h2{margin:0;padding:10px 20px;font-weight:normal;font-size:38px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}", ".mcm-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px;background:var(--surface-secondary-color);}", ".mcm-toolbar>.button{margin:0;min-height:42px;padding:6px 14px;flex:0 0 auto;}", ".mcm-search{flex:1 1 180px;min-width:0;height:42px;box-sizing:border-box;border:2px solid transparent;outline:none;padding:7px 12px;font:inherit;font-size:18px;color:var(--text-color);background:var(--surface-tertiary-color,rgba(0,0,0,0.22));}", ".mcm-search:focus{border-color:var(--button-hover-color);}", ".mcm-count{flex:0 0 auto;min-width:70px;text-align:center;font-size:16px;opacity:0.8;}", ".mcm-scroller{position:relative;flex-grow:1;min-height:0;margin:0;padding:0;box-sizing:border-box;background:var(--surface-secondary-color);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;}", ".mcm-spacer{width:1px;}", ".mcm-scroller>button.clip-menu-entry,.mcm-scroller>button.mcm-folder{position:absolute;left:10px;right:10px;width:auto;margin:0;box-sizing:border-box;}", ".mcm-scroller>button.clip-menu-entry{touch-action:none;user-select:none;-webkit-user-select:none;}", ".mcm-scroller>button.clip-menu-entry.mcm-noanim>.checkmark{animation:none;}", "button.mcm-folder{display:block;padding:10px 20px;text-align:left;white-space:nowrap;clip-path:polygon(0 0,100% 0,calc(100% - 8px) 100%,0 100%);}", "button.mcm-folder.mcm-has-selected{box-shadow:inset 4px 0 0 var(--button-hover-color);}", "button.mcm-folder>h2{margin:0;padding:0 0 6px;overflow:hidden;text-overflow:ellipsis;font-size:24px;font-weight:normal;}", "button.mcm-folder>p{margin:0;overflow:hidden;text-overflow:ellipsis;font-size:18px;opacity:0.7;}", ".mcm-empty{position:absolute;left:0;right:0;top:30px;text-align:center;font-size:20px;opacity:0.7;padding:0 12px;}", ".mcm-panel .clip-menu-wrapper>.button.mcm-disabled{opacity:0.45;}", ".mcm-hint{margin-left:auto;font-size:14px;opacity:0.55;padding-left:10px;}", "@media (max-width:780px){.mcm-panel{top:70px;height:calc(100% - 140px);}.mcm-search{flex-basis:100%;}.mcm-hint{display:none;}}" ].join("");
+        document.head.appendChild(style);
+    }
+    // Only the rows inside the viewport (plus a few) exist; they are reused.
+    function _virtualList(scroller, create, render) {
+        const PAD = 10, GAP = 10, OVERSCAN = 4;
+        const spacer = document.createElement("div");
+        spacer.className = "mcm-spacer";
+        scroller.appendChild(spacer);
+        const pool = [];
+        let items = [];
+        let rowH = 0;
+        let frame = 0;
+        function measure() {
+            if (rowH || !items.length || !scroller.clientHeight) return;
+            const probe = create();
+            render(probe, items[0], 0);
+            probe.style.visibility = "hidden";
+            scroller.appendChild(probe);
+            rowH = probe.offsetHeight + GAP;
+            probe.remove();
+        }
+        function draw(force) {
+            measure();
+            if (!rowH) {
+                for (const el of pool) el.style.display = "none";
+                return;
+            }
+            spacer.style.height = (items.length ? PAD * 2 + items.length * rowH - GAP : 0) + "px";
+            const top = scroller.scrollTop;
+            const first = Math.max(0, Math.floor((top - PAD) / rowH) - OVERSCAN);
+            const last = Math.min(items.length, Math.ceil((top + scroller.clientHeight) / rowH) + OVERSCAN);
+            let used = 0;
+            for (let i = first; i < last; i++, used++) {
+                let el = pool[used];
+                if (!el) {
+                    el = create();
+                    pool.push(el);
+                    scroller.appendChild(el);
+                }
+                if (force || el.__item !== items[i]) {
+                    el.__item = items[i];
+                    el.__index = i;
+                    render(el, items[i], i);
+                }
+                el.style.top = PAD + i * rowH + "px";
+                el.style.display = "";
+            }
+            for (let i = used; i < pool.length; i++) {
+                pool[i].style.display = "none";
+                pool[i].__item = null;
+            }
+        }
+        scroller.addEventListener("scroll", () => {
+            if (frame) return;
+            frame = requestAnimationFrame(() => {
+                frame = 0;
+                draw(false);
+            });
+        }, {
+            passive: true
         });
-        var exportButton = document.createElement("button");
-        exportButton.className = "button";
-        exportButton.innerHTML = '<img class="button-icon" src="images/share.svg"> ';
-        exportButton.append("Export");
-        exportButton.addEventListener("click", function() {
-            var selectedEls = Array.from(container.querySelectorAll(".clip-menu-entry.selected"));
-            if (!selectedEls.length) {
+        return {
+            set(next, resetScroll) {
+                items = next;
+                if (resetScroll) scroller.scrollTop = 0;
+                draw(true);
+            },
+            redraw() {
+                draw(true);
+            },
+            remeasure() {
+                rowH = 0;
+                draw(true);
+            },
+            get items() {
+                return items;
+            },
+            indexAt(clientY) {
+                if (!rowH) return -1;
+                // #ui is scaled on small windows: screen pixels are not layout pixels.
+                const rect = scroller.getBoundingClientRect();
+                const scale = scroller.offsetHeight ? rect.height / scroller.offsetHeight : 1;
+                const y = (clientY - rect.top) / (scale || 1) + scroller.scrollTop - PAD;
+                const i = Math.floor(y / rowH);
+                return Math.max(0, Math.min(items.length - 1, i));
+            },
+            visibleRows() {
+                return pool.filter(el => el.style.display !== "none" && el.__item);
+            }
+        };
+    }
+    const MAX_CLIPS_WATCHED_TOGETHER = 100;
+    let _clipsMenu = null; // the open menu, or null
+    let _pendingClipWatch = null; // clips to watch once the main menu's Clips button runs
+    function _clipsMenuButton(label, icon, extraClass) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "button" + (extraClass ? " " + extraClass : "");
+        if (icon) {
+            const img = document.createElement("img");
+            img.className = "button-icon";
+            img.src = "images/" + icon + ".svg";
+            b.append(img, " ");
+        }
+        const span = document.createElement("span");
+        span.textContent = label;
+        b.appendChild(span);
+        b.setLabel = text => {
+            span.textContent = text;
+        };
+        return b;
+    }
+    function _openClipsMenu(opts) {
+        if (_clipsMenu) return true;
+        injectClipCSS();
+        _injectClipsMenuCSS();
+        const onClose = opts.onClose || null;
+        const fromNativeButton = !!opts.native;
+        const backdrop = document.createElement("div");
+        backdrop.className = "mcm-backdrop";
+        const panel = document.createElement("div");
+        panel.className = "mcm-panel";
+        backdrop.appendChild(panel);
+        const heading = document.createElement("h2");
+        const toolbar = document.createElement("div");
+        toolbar.className = "mcm-toolbar";
+        const mapBack = _clipsMenuButton("Maps", "back");
+        const watchAll = _clipsMenuButton("Watch all", "play");
+        const sortBtn = _clipsMenuButton("", null);
+        sortBtn.title = "Sort order (click to change)";
+        const count = document.createElement("span");
+        count.className = "mcm-count";
+        const clearSel = _clipsMenuButton("Clear", null);
+        const search = document.createElement("input");
+        search.className = "mcm-search";
+        search.type = "search";
+        search.autocomplete = "off";
+        search.spellcheck = false;
+        toolbar.append(mapBack, watchAll, sortBtn, count, clearSel, search);
+        const folderScroller = document.createElement("div");
+        folderScroller.className = "mcm-scroller";
+        const clipScroller = document.createElement("div");
+        clipScroller.className = "mcm-scroller";
+        const empty = document.createElement("div");
+        empty.className = "mcm-empty";
+        const footer = document.createElement("div");
+        footer.className = "clip-menu-wrapper";
+        const backBtn = _clipsMenuButton("Back", "back", "back");
+        const exportBtn = _clipsMenuButton("Export", "share");
+        const importBtn = _clipsMenuButton("Import", "import");
+        const watchBtn = _clipsMenuButton("Watch", "play");
+        const deleteBtn = _clipsMenuButton("Delete", "cancel");
+        const renameBtn = _clipsMenuButton("Rename", "reset");
+        const hint = document.createElement("span");
+        hint.className = "mcm-hint";
+        hint.textContent = "Drag to select · Shift-click range · Right-click map = select all";
+        footer.append(backBtn, exportBtn, importBtn, watchBtn, deleteBtn, renameBtn, hint);
+        panel.append(heading, toolbar, folderScroller, clipScroller, footer);
+        (document.getElementById("ui") || document.body).appendChild(backdrop);
+        let folders = []; // [{key, name, clips, best, known}]
+        let active = null; // open folder or null
+        let sort = "oldest";
+        try {
+            const stored = localStorage.getItem(CLIP_SORT_STORAGE_KEY);
+            if (CLIP_SORTS.includes(stored)) sort = stored;
+        } catch (e) {}
+        const selected = new Set; // clip ids
+        let anchor = -1;
+        let folderQuery = "";
+        let clipQuery = "";
+        let allClips = [];
+        let clipCount = 0;
+        const timeCache = new Map;
+        const timeOf = clip => {
+            let t = timeCache.get(clip.frames);
+            if (t === undefined) {
+                t = framesToTime(clip.frames);
+                timeCache.set(clip.frames, t);
+            }
+            return t;
+        };
+        function reindex() {
+            const clips = _menuClips();
+            allClips = clips;
+            clipCount = clips.length;
+            let names = _trackNames(false);
+            // The game fills its track list lazily; build it once if it is empty.
+            if (!names.size && clips.length && window.__misoTrackList) names = _trackNames(true);
+            const groups = new Map;
+            const missing = [];
+            for (let i = 0; i < clips.length; i++) {
+                const clip = clips[i];
+                clip.__order = i;
+                const key = clip.trackId || "";
+                let group = groups.get(key);
+                if (!group) {
+                    const name = key ? names.get(key) || OLD_TRACK_NAMES.get(key) : null;
+                    if (key && !names.has(key)) missing.push(key);
+                    group = {
+                        key: key,
+                        name: name || (key ? "Unknown map (" + key.slice(0, 8) + ")" : "Unknown map"),
+                        known: !!name,
+                        clips: [],
+                        best: Infinity
+                    };
+                    groups.set(key, group);
+                }
+                group.clips.push(clip);
+                if (clip.frames < group.best) group.best = clip.frames;
+            }
+            folders = Array.from(groups.values()).sort((a, b) => {
+                if (a.known !== b.known) return a.known ? -1 : 1;
+                return a.name.localeCompare(b.name, undefined, {
+                    sensitivity: "base"
+                });
+            });
+            const live = new Set(clips.map(c => c.id));
+            for (const id of selected) if (!live.has(id)) selected.delete(id);
+            if (active) active = groups.get(active.key) || null;
+            // Maps added since the track list was built: one rebuild, after the
+            // menu is on screen, and never twice for the same map.
+            const fresh = missing.filter(k => !_trackListRefreshedFor.has(k));
+            if (fresh.length && window.__misoTrackList) {
+                fresh.forEach(k => _trackListRefreshedFor.add(k));
+                setTimeout(() => {
+                    if (_clipsMenu !== handle) return;
+                    _trackNames(true);
+                    reindex();
+                }, 60);
+            }
+            show();
+        }
+        function folderItems() {
+            const q = folderQuery.trim().toLocaleLowerCase();
+            return q ? folders.filter(f => f.name.toLocaleLowerCase().includes(q)) : folders;
+        }
+        function clipItems() {
+            if (!active) return [];
+            let list = active.clips.slice();
+            if (sort === "newest") list.reverse(); else if (sort === "fastest") list.sort((a, b) => a.frames - b.frames || a.__order - b.__order);
+            const q = clipQuery.trim().toLocaleLowerCase();
+            if (q) list = list.filter(c => ((c.name || "") + " " + timeOf(c) + " " + (c.playerName || "")).toLocaleLowerCase().includes(q));
+            return list;
+        }
+        const folderList = _virtualList(folderScroller, () => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "button mcm-folder";
+            b.title = "Right-click to select or unselect every clip in this map";
+            b.append(document.createElement("h2"), document.createElement("p"));
+            return b;
+        }, (el, f) => {
+            let sel = 0;
+            if (selected.size) for (const c of f.clips) if (selected.has(c.id)) sel++;
+            el.firstChild.textContent = f.name;
+            el.lastChild.textContent = f.clips.length + (f.clips.length === 1 ? " clip" : " clips") + " · best " + timeOf({
+                frames: f.best
+            }) + (sel ? " · " + sel + " selected" : "");
+            el.classList.toggle("mcm-has-selected", sel > 0);
+        });
+        const clipList = _virtualList(clipScroller, () => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "clip-menu-entry button";
+            const check = document.createElement("img");
+            check.className = "checkmark";
+            check.src = "images/checkmark.svg";
+            b.append(document.createElement("h2"), document.createElement("p"), check);
+            return b;
+        }, (el, clip) => {
+            el.classList.add("mcm-noanim");
+            el.firstChild.textContent = clip.name || clip.id;
+            el.children[1].textContent = timeOf(clip) + (clip.playerName ? " · " + clip.playerName : "");
+            el.classList.toggle("selected", selected.has(clip.id));
+        });
+        function show() {
+            const inFolder = !!active;
+            folderScroller.style.display = inFolder ? "none" : "";
+            clipScroller.style.display = inFolder ? "" : "none";
+            mapBack.style.display = inFolder ? "" : "none";
+            watchAll.style.display = inFolder ? "" : "none";
+            sortBtn.style.display = inFolder ? "" : "none";
+            heading.textContent = inFolder ? active.name : "Your Clips (" + clipCount + ")";
+            search.placeholder = inFolder ? "Search clips…" : "Search maps…";
+            search.value = inFolder ? clipQuery : folderQuery;
+            if (inFolder) {
+                watchAll.setLabel("Watch all " + active.clips.length);
+                sortBtn.setLabel(CLIP_SORT_LABELS[sort]);
+                const items = clipItems();
+                clipList.set(items, false);
+                setEmpty(clipScroller, items.length ? "" : "No clips match your search.");
+            } else {
+                const items = folderItems();
+                folderList.set(items, false);
+                setEmpty(folderScroller, items.length ? "" : clipCount ? "No maps match your search." : "No saved clips yet.");
+            }
+            updateSelectionUi();
+        }
+        function setEmpty(scroller, text) {
+            if (!text) {
+                empty.remove();
+                return;
+            }
+            empty.textContent = text;
+            scroller.appendChild(empty);
+        }
+        function selectedClips() {
+            if (!selected.size) return [];
+            return allClips.filter(c => selected.has(c.id));
+        }
+        function updateSelectionUi() {
+            count.textContent = selected.size + " selected";
+            clearSel.style.display = selected.size ? "" : "none";
+            const one = selected.size === 1;
+            exportBtn.classList.toggle("mcm-disabled", !one);
+            renameBtn.classList.toggle("mcm-disabled", !one);
+            deleteBtn.classList.toggle("mcm-disabled", !selected.size);
+            let sameTrack = selected.size > 0;
+            if (sameTrack && selected.size > 1) {
+                let key;
+                for (const c of selectedClips()) {
+                    const k = c.trackId || "";
+                    if (key === undefined) key = k; else if (k !== key) {
+                        sameTrack = false;
+                        break;
+                    }
+                }
+            }
+            watchBtn.classList.toggle("mcm-disabled", !sameTrack);
+            watchBtn.setLabel(selected.size > 1 ? "Watch " + selected.size + " together" : "Watch");
+            watchBtn.title = selected.size && !sameTrack ? "Clips from different maps cannot be watched together" : "";
+        }
+        function refreshRows() {
+            if (active) {
+                for (const el of clipList.visibleRows()) el.classList.toggle("selected", selected.has(el.__item.id));
+            } else {
+                folderList.redraw();
+            }
+            updateSelectionUi();
+        }
+        function setClip(clip, on) {
+            if (on) selected.add(clip.id); else selected.delete(clip.id);
+        }
+        function toggleFolder(f) {
+            const all = f.clips.every(c => selected.has(c.id));
+            for (const c of f.clips) setClip(c, !all);
+            refreshRows();
+        }
+        function openFolder(f) {
+            active = f;
+            clipQuery = "";
+            anchor = -1;
+            clipScroller.scrollTop = 0;
+            show();
+        }
+        function closeFolder() {
+            active = null;
+            show();
+        }
+        // Pointer selection on clips: click toggles, dragging paints the same
+        // state over every row it passes, shift-click selects a range.
+        let swipe = null;
+        function applyRange(from, to, on) {
+            const items = clipList.items;
+            const lo = Math.min(from, to), hi = Math.max(from, to);
+            for (let i = lo; i <= hi; i++) if (items[i]) setClip(items[i], on);
+        }
+        function animateRow(el) {
+            el.classList.remove("mcm-noanim");
+        }
+        clipScroller.addEventListener("pointerdown", ev => {
+            if (ev.pointerType === "mouse" && ev.button !== 0) return;
+            const row = ev.target.closest && ev.target.closest("button.clip-menu-entry");
+            if (!row || !row.__item) return;
+            ev.preventDefault();
+            const i = row.__index;
+            if (ev.shiftKey && anchor >= 0) {
+                applyRange(anchor, i, true);
+            } else {
+                const on = !selected.has(row.__item.id);
+                setClip(row.__item, on);
+                swipe = {
+                    id: ev.pointerId,
+                    on: on,
+                    last: i,
+                    y: ev.clientY,
+                    scroll: 0
+                };
+                anchor = i;
+                try {
+                    clipScroller.setPointerCapture(ev.pointerId);
+                } catch (e) {}
+            }
+            animateRow(row);
+            refreshRows();
+        });
+        function swipeTo(clientY) {
+            const i = clipList.indexAt(clientY);
+            if (i < 0 || i === swipe.last) return;
+            applyRange(swipe.last, i, swipe.on);
+            swipe.last = i;
+            for (const el of clipList.visibleRows()) animateRow(el);
+            refreshRows();
+        }
+        function autoScroll() {
+            if (!swipe || !swipe.scroll) return;
+            clipScroller.scrollTop += swipe.scroll;
+            clipList.redraw();
+            swipeTo(swipe.y);
+            requestAnimationFrame(autoScroll);
+        }
+        clipScroller.addEventListener("pointermove", ev => {
+            if (!swipe || swipe.id !== ev.pointerId) return;
+            ev.preventDefault();
+            swipe.y = ev.clientY;
+            const r = clipScroller.getBoundingClientRect();
+            const edge = 48;
+            const was = swipe.scroll;
+            swipe.scroll = ev.clientY < r.top + edge ? -Math.ceil((r.top + edge - ev.clientY) / 3) : ev.clientY > r.bottom - edge ? Math.ceil((ev.clientY - (r.bottom - edge)) / 3) : 0;
+            if (swipe.scroll && !was) requestAnimationFrame(autoScroll);
+            swipeTo(ev.clientY);
+        });
+        const endSwipe = ev => {
+            if (!swipe || swipe.id !== ev.pointerId) return;
+            try {
+                clipScroller.releasePointerCapture(ev.pointerId);
+            } catch (e) {}
+            swipe = null;
+        };
+        clipScroller.addEventListener("pointerup", endSwipe);
+        clipScroller.addEventListener("pointercancel", endSwipe);
+        clipScroller.addEventListener("click", ev => {
+            // Mouse and touch were handled on pointerdown; this is keyboard Enter/Space.
+            const row = ev.target.closest && ev.target.closest("button.clip-menu-entry");
+            if (!row || !row.__item || ev.detail !== 0) return;
+            setClip(row.__item, !selected.has(row.__item.id));
+            anchor = row.__index;
+            animateRow(row);
+            refreshRows();
+        });
+        clipScroller.addEventListener("contextmenu", ev => ev.preventDefault());
+        folderScroller.addEventListener("click", ev => {
+            const row = ev.target.closest && ev.target.closest("button.mcm-folder");
+            if (row && row.__item) openFolder(row.__item);
+        });
+        folderScroller.addEventListener("contextmenu", ev => {
+            ev.preventDefault();
+            const row = ev.target.closest && ev.target.closest("button.mcm-folder");
+            if (row && row.__item) toggleFolder(row.__item);
+        });
+        let searchTimer = 0;
+        search.addEventListener("input", () => {
+            if (active) clipQuery = search.value; else folderQuery = search.value;
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => {
+                if (active) {
+                    const items = clipItems();
+                    clipList.set(items, true);
+                    setEmpty(clipScroller, items.length ? "" : "No clips match your search.");
+                    anchor = -1;
+                } else {
+                    const items = folderItems();
+                    folderList.set(items, true);
+                    setEmpty(folderScroller, items.length ? "" : "No maps match your search.");
+                }
+            }, 40);
+        });
+        mapBack.addEventListener("click", closeFolder);
+        sortBtn.addEventListener("click", () => {
+            sort = CLIP_SORTS[(CLIP_SORTS.indexOf(sort) + 1) % CLIP_SORTS.length];
+            try {
+                localStorage.setItem(CLIP_SORT_STORAGE_KEY, sort);
+            } catch (e) {}
+            anchor = -1;
+            show();
+        });
+        clearSel.addEventListener("click", () => {
+            selected.clear();
+            refreshRows();
+        });
+        watchAll.addEventListener("click", () => {
+            if (!active) return;
+            selected.clear();
+            for (const c of active.clips) selected.add(c.id);
+            refreshRows();
+            watch(active.clips.slice());
+        });
+        backBtn.addEventListener("click", () => close(true));
+        exportBtn.addEventListener("click", () => {
+            const clips = selectedClips();
+            if (!clips.length) {
                 alert("Please select a clip first!");
                 return;
             }
-            if (selectedEls.length > 1) {
+            if (clips.length > 1) {
                 alert("Please select only one clip to export.");
                 return;
             }
-            var idx = Array.from(container.children).indexOf(selectedEls[0]);
-            var clip = clipData[idx];
-            createBoxDisplay(toClipExport(clip));
+            createBoxDisplay(toClipExport(clips[0]));
         });
-        var importButton = document.createElement("button");
-        importButton.className = "button";
-        importButton.innerHTML = '<img class="button-icon" src="images/import.svg"> ';
-        importButton.append("Import");
-        importButton.addEventListener("click", function() {
-            createBoxDisplay("", function(code) {
+        importBtn.addEventListener("click", () => {
+            createBoxDisplay("", code => {
                 if (!code) return;
-                var decoded = fromClipExport(code);
+                const decoded = fromClipExport(code);
                 if (!decoded) {
                     alert("Invalid clip code.");
                     return;
@@ -953,151 +1928,264 @@ window.polytrackModConfiguration = {
                     alert("Failed to save imported clip: storage is full.");
                     return;
                 }
-                clipData.push(decoded);
-                createEntry(decoded);
+                reindex();
             });
         });
-        var watchButton = document.createElement("button");
-        watchButton.className = "button";
-        watchButton.innerHTML = '<img class="button-icon" src="images/play.svg"> ';
-        watchButton.append("Watch");
-        watchButton.addEventListener("click", function() {
-            var selectedEls = Array.from(container.querySelectorAll(".clip-menu-entry.selected"));
-            if (!selectedEls.length) return;
-            var clips = selectedEls.map(function(el) {
-                var idx = Array.from(container.children).indexOf(el);
-                return clipData[idx];
-            });
-            background.remove();
-            watchClips(clips);
-        });
-        var deleteButton = document.createElement("button");
-        deleteButton.className = "button";
-        deleteButton.innerHTML = '<img class="button-icon" src="images/cancel.svg"> ';
-        deleteButton.append("Delete");
-        deleteButton.addEventListener("click", function() {
-            var selectedEls = Array.from(container.querySelectorAll(".clip-menu-entry.selected"));
-            if (!selectedEls.length) return;
-            var items = selectedEls.map(function(el) {
-                var idx = Array.from(container.children).indexOf(el);
-                return { el: el, idx: idx, clip: clipData[idx] };
-            });
-            items.sort(function(a, b) {
-                return b.idx - a.idx;
-            });
-            var confirmMessage;
-            if (items.length === 1) {
-                var soloName = items[0].clip && items[0].clip.name ? items[0].clip.name : "this clip";
-                confirmMessage = 'Are you sure you want to delete "' + soloName + '"? This cannot be undone.';
-            } else {
-                confirmMessage = "Are you sure you want to delete these " + items.length + " clips? This cannot be undone.";
-            }
-            if (!confirm(confirmMessage)) {
-                return;
-            }
-            var failedNames = [];
-            items.forEach(function(item) {
-                if (!localDeleteClip(item.clip.id)) {
-                    failedNames.push(item.clip && item.clip.name ? item.clip.name : "clip");
-                    return;
-                }
-                clipData.splice(item.idx, 1);
-                item.el.remove();
-            });
-            if (failedNames.length) {
-                alert("Failed to delete: " + failedNames.join(", "));
-            }
-        });
-        var renameButton = document.createElement("button");
-        renameButton.className = "button";
-        renameButton.innerHTML = '<img class="button-icon" src="images/reset.svg"> ';
-        renameButton.append("Rename");
-        renameButton.addEventListener("click", function() {
-            var selectedEls = Array.from(container.querySelectorAll(".clip-menu-entry.selected"));
-            if (!selectedEls.length) return;
-            if (selectedEls.length > 1) {
+        renameBtn.addEventListener("click", () => {
+            const clips = selectedClips();
+            if (!clips.length) return;
+            if (clips.length > 1) {
                 alert("Please select only one clip to rename.");
                 return;
             }
-            createBoxDisplay("", function(newName) {
+            const id = clips[0].id;
+            createBoxDisplay(clips[0].name || "", newName => {
                 if (!newName) return;
-                var selected = selectedEls[0];
-                var idx = Array.from(container.children).indexOf(selected);
-                var clip = clipData[idx];
-                if (!localRenameClip(clip.id, newName)) {
+                if (!localRenameClip(id, newName)) {
                     alert("Failed to rename clip.");
                     return;
                 }
-                clip.name = newName;
-                selected.querySelector("h2").textContent = newName;
+                reindex();
             });
         });
-        function refreshEntryAvailability() {
-            var selectedEls = Array.from(container.querySelectorAll(".clip-menu-entry.selected"));
-            var selectedTrackId = selectedEls.length ? clipData[Array.from(container.children).indexOf(selectedEls[0])].trackId || null : null;
-            Array.from(container.children).forEach(function(el, idx) {
-                if (el.classList.contains("selected")) {
-                    el.classList.remove("track-mismatch");
-                    return;
-                }
-                var trackId = clipData[idx].trackId || null;
-                if (selectedEls.length && trackId !== selectedTrackId) {
-                    el.classList.add("track-mismatch");
-                } else {
-                    el.classList.remove("track-mismatch");
-                }
+        deleteBtn.addEventListener("click", () => {
+            const clips = selectedClips();
+            if (!clips.length) return;
+            const message = clips.length === 1 ? 'Are you sure you want to delete "' + (clips[0].name || "this clip") + '"? This cannot be undone.' : "Are you sure you want to delete these " + clips.length + " clips? This cannot be undone.";
+            if (!confirm(message)) return;
+            // One write for the whole selection; only these clips are removed.
+            if (!localDeleteClips(new Set(clips.map(c => c.id)))) {
+                alert("Failed to delete the selected clips.");
+                return;
+            }
+            selected.clear();
+            anchor = -1;
+            reindex();
+        });
+        watchBtn.addEventListener("click", () => {
+            const clips = selectedClips();
+            if (!clips.length) return;
+            watch(clips);
+        });
+        function watch(clips) {
+            const trackId = clips[0].trackId || "";
+            if (!clips.every(c => (c.trackId || "") === trackId)) {
+                alert("Please select clips from the same map to watch them together.");
+                return;
+            }
+            if (!window.__clipRecordingClass || !window.__clipTimeClass) {
+                alert("Engine not ready.");
+                return;
+            }
+            if (trackId && !_trackNames(false).has(trackId) && !_trackNames(true).has(trackId)) {
+                alert("These clip(s) are for a track that isn't in your track list right now (" + (OLD_TRACK_NAMES.get(trackId) || trackId) + "). Open that track yourself, then try watching the clip(s) again.");
+                return;
+            }
+            // Several hundred replays at once crash the physics engine.
+            if (clips.length > MAX_CLIPS_WATCHED_TOGETHER) {
+                if (!confirm("Watch the " + MAX_CLIPS_WATCHED_TOGETHER + " fastest of these " + clips.length + " clips? More than " + MAX_CLIPS_WATCHED_TOGETHER + " at once can crash the game.")) return;
+                clips = clips.slice().sort((a, b) => a.frames - b.frames).slice(0, MAX_CLIPS_WATCHED_TOGETHER);
+            }
+            if (fromNativeButton) {
+                // Same as the old Watch: the main menu is already hidden.
+                close(false);
+                watchClips(clips);
+                return;
+            }
+            const game = window.__misoGame;
+            if (_onMainMenu()) {
+                close(false);
+                _startWatchFromMenu(clips);
+                return;
+            }
+            // Races, clip replays and menu screens can be left for the main
+            // menu; the editor and garage (unsaved work) cannot.
+            if (!game || game.kind() === "other" || document.querySelector(".editor-ui")) {
+                alert("Leave the editor or garage first, then watch the clips.");
+                return;
+            }
+            const inRun = typeof window.__misoInRun === "function" && window.__misoInRun();
+            if (inRun && !confirm("Leave the current race to watch " + (clips.length === 1 ? "this clip" : "these " + clips.length + " clips") + "?")) return;
+            close(false);
+            const before = game.state();
+            game.toMenu();
+            _waitFor(() => game.state() !== before && _onMainMenu(), 1e4).then(ok => {
+                if (ok) _startWatchFromMenu(clips); else alert("Could not get back to the main menu to play the clips. Open them from the Clips button there.");
             });
-            if (selectedEls.length > 1) {
-                watchButton.textContent = "";
-                watchButton.innerHTML = '<img class="button-icon" src="images/play.svg"> ';
-                watchButton.append("Watch " + selectedEls.length + " together");
-            } else {
-                watchButton.textContent = "";
-                watchButton.innerHTML = '<img class="button-icon" src="images/play.svg"> ';
-                watchButton.append("Watch");
+        }
+        function onKey(ev) {
+            if (ev.type !== "keydown") return;
+            if (document.querySelector(".clip-box-bg")) return; // rename/import/export box is up
+            const typing = ev.target === search;
+            if (ev.key === "Escape") {
+                ev.preventDefault();
+                if (typing && search.value) {
+                    search.value = "";
+                    search.dispatchEvent(new Event("input"));
+                } else if (active) closeFolder(); else close(true);
+                return;
+            }
+            if (typing) return;
+            if (ev.code === getClipsMenuKeyBind() && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+                ev.preventDefault();
+                close(true);
+                return;
+            }
+            if ((ev.ctrlKey || ev.metaKey) && ev.code === "KeyF") {
+                ev.preventDefault();
+                search.focus();
+                return;
+            }
+            if ((ev.ctrlKey || ev.metaKey) && ev.code === "KeyA" && active) {
+                ev.preventDefault();
+                for (const c of clipList.items) selected.add(c.id);
+                refreshRows();
+                return;
+            }
+            if (ev.key === "Delete" && selected.size) {
+                ev.preventDefault();
+                deleteBtn.click();
             }
         }
-        function createEntry(clip) {
-            var btn = document.createElement("button");
-            btn.className = "clip-menu-entry button";
-            var h2 = document.createElement("h2");
-            h2.textContent = clip.name;
-            var p = document.createElement("p");
-            var trackLabel = getTrackNameById(clip.trackId) || clip.trackId || "Unknown track";
-            p.textContent = trackLabel + " · " + framesToTime(clip.frames);
-            var checkmark = document.createElement("img");
-            checkmark.className = "checkmark";
-            checkmark.src = "images/checkmark.svg";
-            btn.addEventListener("click", function() {
-                if (btn.classList.contains("track-mismatch")) {
-                    alert("You can only watch multiple clips together if they're on the same map.");
-                    return;
-                }
-                btn.classList.toggle("selected");
-                refreshEntryAvailability();
-            });
-            btn.appendChild(h2);
-            btn.appendChild(p);
-            btn.appendChild(checkmark);
-            container.appendChild(btn);
-        }
-        clipData.forEach(function(clip) {
-            createEntry(clip);
+        let downOnBackdrop = false;
+        backdrop.addEventListener("pointerdown", ev => {
+            downOnBackdrop = ev.target === backdrop;
         });
-        refreshEntryAvailability();
-        var wrapper = document.createElement("div");
-        wrapper.className = "clip-menu-wrapper";
-        wrapper.appendChild(backButton);
-        wrapper.appendChild(exportButton);
-        wrapper.appendChild(importButton);
-        wrapper.appendChild(watchButton);
-        wrapper.appendChild(deleteButton);
-        wrapper.appendChild(renameButton);
-        background.appendChild(headText);
-        background.appendChild(container);
-        background.appendChild(wrapper);
-        ui.appendChild(background);
+        backdrop.addEventListener("click", ev => {
+            if (ev.target === backdrop && downOnBackdrop) close(true);
+            downOnBackdrop = false;
+        });
+        // Keep the wheel from reaching the game behind (camera zoom etc).
+        backdrop.addEventListener("wheel", ev => ev.stopPropagation());
+        function onResize() {
+            folderList.remeasure();
+            clipList.remeasure();
+        }
+        window.addEventListener("resize", onResize);
+        function close(callOnClose) {
+            if (_clipsMenu !== handle) return;
+            _clipsMenu = null;
+            window.removeEventListener("resize", onResize);
+            backdrop.remove();
+            if (callOnClose && onClose) onClose();
+        }
+        const handle = {
+            reindex: reindex,
+            onKey: onKey,
+            close: close
+        };
+        _clipsMenu = handle;
+        reindex();
+        // Rows are measured once the panel has a size.
+        requestAnimationFrame(() => {
+            if (_clipsMenu === handle) {
+                folderList.remeasure();
+                clipList.remeasure();
+            }
+        });
+        return true;
     }
+    function _clipsNativeButton() {
+        return document.querySelector("[data-miso-clips]");
+    }
+    function _onMainMenu() {
+        const game = window.__misoGame;
+        if (!game || !game.isMenu()) return false;
+        const b = _clipsNativeButton();
+        if (!b || !b.isConnected || !b.getClientRects().length) return false;
+        for (let el = b; el && el !== document.body; el = el.parentElement) {
+            const cs = getComputedStyle(el);
+            if (cs.display === "none" || cs.visibility === "hidden" || el.classList.contains("hidden") || Number(cs.opacity) === 0) return false;
+        }
+        return true;
+    }
+    function _startWatchFromMenu(clips) {
+        // The Clips button hides the main menu the way the game expects, then
+        // calls createClipsMenu, which hands the clips to watchClips.
+        _pendingClipWatch = clips;
+        _clipsNativeButton().click();
+        if (_pendingClipWatch) {
+            _pendingClipWatch = null;
+            watchClips(clips);
+        }
+    }
+    function _waitFor(test, ms) {
+        const end = performance.now() + ms;
+        return new Promise(resolve => {
+            const tick = () => {
+                let ok = false;
+                try {
+                    ok = test();
+                } catch (e) {
+                    ok = false;
+                }
+                if (ok) setTimeout(() => resolve(true), 50); else if (performance.now() > end) resolve(false); else setTimeout(tick, 50);
+            };
+            tick();
+        });
+    }
+    // The Clips button on the main menu.
+    function createClipsMenu(onCloseMenu) {
+        if (_pendingClipWatch) {
+            const clips = _pendingClipWatch;
+            _pendingClipWatch = null;
+            watchClips(clips);
+            return;
+        }
+        if (_clipsMenu) _clipsMenu.close(false);
+        _openClipsMenu({
+            onClose: onCloseMenu,
+            native: true
+        });
+    }
+    function _typingSomewhere(target) {
+        const el = target && target.nodeType === 1 ? target : document.activeElement;
+        return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+    }
+    window.addEventListener("keydown", ev => {
+        if (_clipsMenu) {
+            // The menu has the keyboard: nothing reaches the game (keyup still
+            // does, so a key held while opening is released normally).
+            ev.stopImmediatePropagation();
+            _clipsMenu.onKey(ev);
+            return;
+        }
+        if (ev.code !== getClipsMenuKeyBind() || ev.repeat || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
+        if (_typingSomewhere(ev.target) || window.__misoClipKeyBindCapturing) return;
+        if (document.querySelector(".clip-box-bg")) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        _openClipsMenu({
+            onClose: null,
+            native: false
+        });
+    }, true);
+    // Typing in the menu's search box must not drive the car either.
+    window.addEventListener("keypress", ev => {
+        if (_clipsMenu) ev.stopImmediatePropagation();
+    }, true);
+    window.addEventListener("storage", ev => {
+        if (_clipsMenu && (!ev.key || ev.key === CLIPS_STORAGE_KEY)) _clipsMenu.reindex();
+    });
+    // Read the clips while the game idles, so the first open is instant.
+    window.addEventListener("load", () => setTimeout(() => {
+        const warm = () => {
+            try {
+                _menuClips();
+            } catch (e) {}
+        };
+        window.requestIdleCallback ? requestIdleCallback(warm, {
+            timeout: 4e3
+        }) : warm();
+    }, 3e3));
+    window.__misoClipsMenu = {
+        open: () => _openClipsMenu({
+            onClose: null,
+            native: false
+        }),
+        isOpen: () => !!_clipsMenu,
+        onMainMenu: _onMainMenu
+    };
     const GRINDING_STORAGE_KEY = "miso_grinding_stats";
     let _grindTrackId = null;
     let _grindSessionTimeMs = 0;
@@ -3802,7 +4890,7 @@ window.polytrackModConfiguration = {
                         i.get(this, _, "f").lightDirection = i.get(this, I, "f").clone().negate().normalize(), 
                         i.get(this, _, "f").update();
                     }
-                    i.get(this, y, "m", N).call(this), i.get(this, y, "m", G).call(this), i.get(this, k, "f").render(i.get(this, T, "f"), i.get(this, M, "f"));
+                    i.get(this, y, "m", N).call(this), i.get(this, y, "m", G).call(this), i.get(this, k, "f").render(i.get(this, T, "f"), i.get(this, M, "f")); window.__misoOptimizer && window.__misoOptimizer.rendered(i.get(this, k, "f"), i.get(this, T, "f"), i.get(this, M, "f"));
                 }
                 addMaterial(e) {
                     const t = Array.isArray(e) ? e : [ e ];
@@ -6306,7 +7394,7 @@ window.polytrackModConfiguration = {
                     (t || l.get(this, ie, "f").frames % 50 == 0) && l.get(this, $, "f")?.call(this, l.get(this, ie, "f"));
                 }
                 update(e) {
-                    if (l.get(this, G, "m", Xe).call(this), l.get(this, De, "f")?.update(e), null != l.get(this, be, "f")) {
+                    if (window.__misoOptimizer && window.__misoOptimizer.car(this, l.get(this, ie, "f").frames), l.get(this, G, "m", Xe).call(this), l.get(this, De, "f")?.update(e), null != l.get(this, be, "f")) {
                         const e = this.getPosition(), t = new THREE.Vector3(0, 1, 0).applyQuaternion(this.getQuaternion()), n = 1.75;
                         l.get(this, be, "f").position.copy(e.clone().addScaledVector(t, n));
                         const i = l.get(this, be, "f").position.distanceToSquared(l.get(this, Ae, "f").camera.position), r = 2.5, a = 50;
@@ -7512,7 +8600,7 @@ window.polytrackModConfiguration = {
                         if (!entry) return false;
                         u(entry.trackMetadata, entry.trackEnvironment, entry.trackData, entry.category, entry.trackId, entry.thumbnail);
                         return true;
-                    }, window.__miso_getTrackName = trackId => {
+                    }, window.__misoTrackList = doRefresh => (doRefresh && this.refresh(), i.get(this, B, "f")), window.__miso_getTrackName = trackId => {
                         let entry = i.get(this, B, "f").find(e => e.trackId === trackId);
                         if (!entry) {
                             this.refresh();
@@ -21429,6 +22517,8 @@ window.polytrackModConfiguration = {
                 A: () => _
             });
             var i, r, a, s, o, l, c, h, d, u, p, f, g, m = __webpack_require__(1635), THREE = __webpack_require__(4922), TrackDataModule = __webpack_require__(8438), TrackPartDetectorType = __webpack_require__(2247).A, TrackPartColorId = __webpack_require__(4183).A, TrackEnvironment = __webpack_require__(5169).A, SunDirection = __webpack_require__(7680).A, TrackPartTransform = __webpack_require__(5735), k = __webpack_require__(3476), E = __webpack_require__(8739);
+            // The optimizer draws the track with three.js materials of its own.
+            window.__misoOptimizer && window.__misoOptimizer.three(THREE);
             class T {
                 constructor(e, t, n, i, r, a, s, o, l, c) {
                     if (this.checkpointOrder = null, this.startOrder = null, this.x = e, this.y = t, 
@@ -21613,7 +22703,7 @@ window.polytrackModConfiguration = {
                                 const e = new THREE.InstancedMesh(a.geometry, a.material, chunkParts.length);
                                 e.matrixAutoUpdate = !1, e.matrixWorldAutoUpdate = !1, e.frustumCulled = !0, e.castShadow = h, 
                                 e.receiveShadow = !0;
-                                for (let t = 0; t < chunkParts.length; ++t) e.setMatrixAt(t, chunkParts[t].matrix);
+                                for (let t = 0; t < chunkParts.length; ++t) e.setMatrixAt(t, chunkParts[t].matrix); e.userData.ptOptParts = chunkParts, e.layers.enable(31);
                                 e.instanceMatrix.needsUpdate = !0; e.computeBoundingSphere();
                                 if (m.get(this, r, "f").scene.add(e), m.get(this, u, "f").push(e), null != c) {
                                     const n = new E.t(e, c);
@@ -30022,7 +31112,7 @@ window.polytrackModConfiguration = {
                 }
             }), s.addFinishCallback(e => {
                 const t = e.getTime();
-                window.__misoOnFinish && window.__misoOnFinish(t.numberOfFrames);
+                window.__misoOnFinish && window.__misoOnFinish(t.numberOfFrames), window.__misoOptimizer && window.__misoOptimizer.finished(t.numberOfFrames);
                 const i = e.getRecording(), r = e.getCarStyle();
                 let a;
                 const s = C.get(this, Ua, "f");
@@ -30081,8 +31171,8 @@ window.polytrackModConfiguration = {
                         break;
 
                       case Yt.Competitive:
-                        null != o && C.get(this, za, "f").time.equals(o.time) ? e = null : (C.get(this, Sa, "f").multiplayerConnection.sendRecord(C.get(this, Sa, "f").sessionId, C.get(this, za, "f").time), 
-                        e = C.get(this, za, "f"));
+                        null != o && C.get(this, za, "f").time.equals(o.time) ? e = null : (C.get(this, Sa, "f").multiplayerConnection.sendRecord(C.get(this, Sa, "f").sessionId, C.get(this, za, "f").time),
+                        e = C.get(this, Ua, "f") ?? C.get(this, za, "f")); // the ghost stays on your personal best
                         break;
 
                       default:
@@ -30166,7 +31256,8 @@ window.polytrackModConfiguration = {
                         recording: e.settings.recording
                     }, e.checkpoints = r, e.finishSpeedKmh = null;
                 }
-                if (null == C.get(this, Sa, "f")) {
+                {
+                    // Also in multiplayer, where the ghost is your personal best.
                     const n = new VisualCar(null, t, e.settings.recording, null, C.get(this, zr, "f"), C.get(this, Nr, "f"), C.get(this, Ir, "f"), C.get(this, Pr, "f"), C.get(this, Yr, "f"), C.get(this, Gr, "f"), null);
                     n.setCarStyle(e.settings.carStyle), n.audioVolume = C.get(this, Oa, "f"), C.get(this, _r, "m", $a).call(this), 
                     e.car = n, e.hasEnded = !1;
@@ -30429,8 +31520,10 @@ window.polytrackModConfiguration = {
                     w.multiplayerConnection.addServerMessageCallback(C.set(this, Ca, e => {
                         C.get(this, ia, "f")?.show(e);
                     }, "f")), 0 != y.length) throw new Error("Ghost settings should not be provided in multiplayer");
-                    if (w.gameMode == Yt.Casual && null != C.get(this, Ua, "f")) {
-                        w.multiplayerConnection.sendRecord(w.sessionId, C.get(this, Ua, "f").time);
+                    if (null != C.get(this, Ua, "f")) {
+                        // Your personal best is the ghost in both modes; it is only
+                        // reported to the lobby in casual, as before.
+                        w.gameMode == Yt.Casual && w.multiplayerConnection.sendRecord(w.sessionId, C.get(this, Ua, "f").time);
                         const e = C.get(this, Dr, "f").getCurrentUserProfile();
                         C.set(this, xa, [ {
                             car: null,
@@ -37078,6 +38171,35 @@ window.polytrackModConfiguration = {
             (() => {
                 const _container = C.get(this, ks, "f");
                 const _row = document.createElement("div");
+                _row.className = "setting key-binding";
+                const _label = document.createElement("p");
+                _label.textContent = "Open clips menu";
+                _row.appendChild(_label);
+                const _wrap = document.createElement("div");
+                _wrap.className = "button-wrapper";
+                const _keyBtn = document.createElement("button");
+                _keyBtn.className = "button";
+                _keyBtn.textContent = formatClipKeyName(getClipsMenuKeyBind());
+                _keyBtn.addEventListener("click", () => {
+                    _keyBtn.textContent = "Press any key...";
+                    window.__misoClipKeyBindCapturing = true;
+                    const _capture = ev => {
+                        window.removeEventListener("keydown", _capture, true);
+                        window.__misoClipKeyBindCapturing = false;
+                        ev.preventDefault();
+                        ev.stopImmediatePropagation();
+                        if (ev.code !== "Escape") setClipsMenuKeyBind(ev.code);
+                        _keyBtn.textContent = formatClipKeyName(getClipsMenuKeyBind());
+                    };
+                    window.addEventListener("keydown", _capture, true);
+                });
+                _wrap.appendChild(_keyBtn);
+                _row.appendChild(_wrap);
+                _container.appendChild(_row);
+            })();
+            (() => {
+                const _container = C.get(this, ks, "f");
+                const _row = document.createElement("div");
                 _row.className = "setting";
                 const _label = document.createElement("p");
                 _label.textContent = "Auto-clip on personal best";
@@ -39005,7 +40127,7 @@ window.polytrackModConfiguration = {
             for (const e of C.get(this, Gc, "f")) C.get(this, Bc, "f").removeChild(e);
             C.set(this, Gc, [], "f");
             const clipsBtn = document.createElement("button");
-            clipsBtn.className = "button button-image", clipsBtn.innerHTML = '<img src="images/preview.svg">', 
+            clipsBtn.className = "button button-image", clipsBtn.setAttribute("data-miso-clips", ""), clipsBtn.innerHTML = '<img src="images/preview.svg">',
             clipsBtn.addEventListener("click", () => {
                 n.playUIClick(), C.get(this, vc, "m", qc).call(this), C.get(this, vc, "m", Xc).call(this), 
                 createClipsMenu(() => {
@@ -39528,6 +40650,116 @@ window.polytrackModConfiguration = {
                 }).catch(e => {
                     console.error(e);
                 }), C.set(this, Xh, [ {
+                    id: "387aab2d3400ebf74b5a780d15c911cdc695053b94be3e7ad23f6ae313b2471c",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "La Infinita",
+                        author: "BonnieBeans",
+                        lastModified: new Date("2026-09-06T00:51:55.000Z")
+                    },
+                    environment: TrackEnvironment.Winter,
+                    trackUrl: "tracks/community/la_infinita.track",
+                    thumbnail: "tracks/community/thumbnails/la_infinita.png"
+                }, {
+                    id: "a680fa81e6a4b9dec06b4197833f0a96334a275faf387d495c9c674ffd6b8686",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "Oyasumi",
+                        author: "Karpin, Dice",
+                        lastModified: new Date("2026-09-04T14:16:40.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/oyasumi.track",
+                    thumbnail: "tracks/community/thumbnails/oyasumi.png"
+                }, {
+                    id: "439f1c61263987365996667f99d65f899ec482dfe21c64edcd9a1b1ae5b4a0a9",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "Zenith",
+                        author: "HummusHere",
+                        lastModified: new Date("2026-07-29T18:47:49.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/zenith.track",
+                    thumbnail: "tracks/community/thumbnails/zenith.png"
+                }, {
+                    id: "dc7783fef2a5fbb7a2d75b9c6fdd6a9d600b833d47c6274374ea4388c707517a",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "𝔚𝔦𝔫𝔱𝔢𝔯𝔱𝔦𝔡𝔢",
+                        author: "Vanyayuyay + Kaiser-Burn",
+                        lastModified: new Date("2026-09-13T17:06:50.000Z")
+                    },
+                    environment: TrackEnvironment.Winter,
+                    trackUrl: "tracks/community/wintertide.track",
+                    thumbnail: "tracks/community/thumbnails/wintertide.png"
+                }, {
+                    id: "f40d385d5e97e00a166a9a05d19789d8f2bf3621a8c1c8919c8bec41ab6347ab",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "The CrossFades",
+                        author: "CXKat",
+                        lastModified: new Date("2026-09-13T20:43:20.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/the_crossfades.track",
+                    thumbnail: "tracks/community/thumbnails/the_crossfades.png"
+                }, {
+                    id: "d57a81355f36d5ef0bd2c063d251baf6d28401c275a8b3e3a62e0ae5071a2559",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "Out of Bounds",
+                        author: "Kiki",
+                        lastModified: new Date("2026-06-22T20:47:30.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/out_of_bounds.track",
+                    thumbnail: "tracks/community/thumbnails/out_of_bounds.png"
+                }, {
+                    id: "225fad12335dadc12b60bfa1b31369b1026d8a084fd4670583870fb3b71f7ec0",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "Solaris",
+                        author: "HummusHere & cheesebob",
+                        lastModified: new Date("2026-06-07T19:59:43.000Z")
+                    },
+                    environment: TrackEnvironment.Desert,
+                    trackUrl: "tracks/community/solaris.track",
+                    thumbnail: "tracks/community/thumbnails/solaris.png"
+                }, {
+                    id: "0338f449b9948f06c03ffc2ab3ab6cf551fd08a9f2c09a16156b93ef52dd4411",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "݁˖.˚ Evanescent Bliss. ݁₊˚ .",
+                        author: "Raylee & HummusHere",
+                        lastModified: new Date("2026-07-19T03:28:11.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/evanescent_bliss.track",
+                    thumbnail: "tracks/community/thumbnails/evanescent_bliss.png"
+                }, {
+                    id: "27c3384de80b1bed23f1ea15316abe62c8cca33e955805f23d461803f6dee8d4",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "𐌀𐌕𐌋𐌀𐌍𐌕𐌉𐌔",
+                        author: "Apex & Xander",
+                        lastModified: new Date("2026-09-13T09:57:59.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/atlantis.track",
+                    thumbnail: "tracks/community/thumbnails/atlantis.png"
+                }, {
+                    id: "d9bc51ec180bc46558e079c7949ba10b9ade52078c4c145f217a6a8543df2377",
+                    group: "0.6.3",
+                    trackMetadata: {
+                        name: "Tucks Factory",
+                        author: "Tuck and Mask",
+                        lastModified: new Date("2026-09-02T12:38:21.000Z")
+                    },
+                    environment: TrackEnvironment.Summer,
+                    trackUrl: "tracks/community/tucks_factory.track",
+                    thumbnail: "tracks/community/thumbnails/tucks_factory.png"
+                }, {
                     id: "5159a8dac6a1f397407a7b5233ad570613531f6609f7dc897490c28c9f2c7a4e",
                     group: "0.6.1",
                     trackMetadata: {
@@ -39543,7 +40775,7 @@ window.polytrackModConfiguration = {
                     group: "0.6.1",
                     trackMetadata: {
                         name: "Stardust",
-                        author: "zihut",
+                        author: "CXKat",
                         lastModified: new Date("2026-05-16T03:23:21.000Z")
                     },
                     environment: TrackEnvironment.Summer,
@@ -39554,7 +40786,7 @@ window.polytrackModConfiguration = {
                     group: "0.6.1",
                     trackMetadata: {
                         name: "Overclocked",
-                        author: "zihut",
+                        author: "CXKat",
                         lastModified: new Date("2026-05-15T03:23:21.000Z")
                     },
                     environment: TrackEnvironment.Summer,
@@ -39575,7 +40807,7 @@ window.polytrackModConfiguration = {
                     id: "2ec74a179c8aba94354e3c6dee2a2920bedd7d84adf4d0a691f4a7453afdb1e8",
                     group: "0.6.1",
                     trackMetadata: {
-                        name: "The Eldtrich Estate",
+                        name: "The Eldritch Estate",
                         author: "HummusHere",
                         lastModified: new Date("2026-06-16T03:23:21.000Z")
                     },
@@ -39587,19 +40819,19 @@ window.polytrackModConfiguration = {
                     group: "0.6.1",
                     trackMetadata: {
                         name: "Star Bound",
-                        author: "skrdh & zihcx",
+                        author: "skrdh & CXKat",
                         lastModified: new Date("2026-06-16T03:23:21.000Z")
                     },
                     environment: TrackEnvironment.Desert,
                     trackUrl: "tracks/community/star_bound.track",
                     thumbnail: "tracks/community/thumbnails/star_bound.png"
                 }, {
-                    id: "b3ebc0effd774ddfb625debd8deee79ddebb2769dadcd362f22f767485dc31cb",
+                    id: "81cede50724b1ee0c2ebcef973c37d620680766bd75771c5ae2728b8732c7a66",
                     group: "0.6.1",
                     trackMetadata: {
                         name: "Natsu",
                         author: "ben, 10quo07, BLAK3",
-                        lastModified: new Date("2026-06-16T03:23:21.000Z")
+                        lastModified: new Date("2026-05-30T09:42:57.000Z")
                     },
                     environment: TrackEnvironment.Summer,
                     trackUrl: "tracks/community/natsu.track",
@@ -39675,7 +40907,7 @@ window.polytrackModConfiguration = {
                     group: "0.6.0",
                     trackMetadata: {
                         name: "Sky Bound",
-                        author: "Zihcx",
+                        author: "CXKat",
                         lastModified: null
                     },
                     environment: TrackEnvironment.Summer,
@@ -39796,7 +41028,7 @@ window.polytrackModConfiguration = {
                     group: "0.6.0",
                     trackMetadata: {
                         name: "Frosted Fjords 寒い",
-                        author: "Zihcx",
+                        author: "CXKat",
                         lastModified: null
                     },
                     environment: TrackEnvironment.Winter,
@@ -39835,17 +41067,6 @@ window.polytrackModConfiguration = {
                     environment: TrackEnvironment.Summer,
                     trackUrl: "tracks/community/tangled_cliffs.track",
                     thumbnail: "tracks/community/thumbnails/tangled_cliffs.png"
-                }, {
-                    id: "cad05ca9fb4b1d15b35dc752c3df26d8de422639f65e1041c018b841f641a21a",
-                    group: "0.6.0",
-                    trackMetadata: {
-                        name: "Dinruth",
-                        author: "Blu3bolt ",
-                        lastModified: null
-                    },
-                    environment: TrackEnvironment.Desert,
-                    trackUrl: "tracks/community/dinruth.track",
-                    thumbnail: "tracks/community/thumbnails/dinruth.png"
                 }, {
                     id: "9e53d03f4efe86834c49ce202b528d769d9aa7a6e17732d0fc56440463956a1b",
                     group: "0.6.0",
@@ -39989,17 +41210,6 @@ window.polytrackModConfiguration = {
                     environment: TrackEnvironment.Summer,
                     trackUrl: "tracks/community/ghost_city.track",
                     thumbnail: "tracks/community/thumbnails/ghost_city.png"
-                }, {
-                    id: "5aafb733c264d51b09beedc7bd7eabb5e65bdded338980fcb14ae5ce36955572",
-                    group: "0.5.1",
-                    trackMetadata: {
-                        name: "Asguardia",
-                        author: "Viper & Bowl of Petunias ft. Jurre",
-                        lastModified: null
-                    },
-                    environment: TrackEnvironment.Summer,
-                    trackUrl: "tracks/community/asguardia.track",
-                    thumbnail: "tracks/community/thumbnails/asguardia.png"
                 }, {
                     id: "5ea46b3ae268a0196dcc59dabe88926400b56e29814658bfed06a284f837cefd",
                     group: "0.5.1",
@@ -43239,6 +44449,13 @@ window.polytrackModConfiguration = {
             };
             let Q = new gh(p, v, A, m, y, b, E, w, S, h, l, e, n, r, x, t, !1, null, _, C, W, j, K, q), J = 0;
             window.__misoInRun = () => Q instanceof ts && !!Q.__misoIsRealRun;
+            // Game state for the clips menu, so Watch can leave a race for the main menu first.
+            window.__misoGame = {
+                state: () => Q,
+                isMenu: () => Q instanceof gh,
+                kind: () => Q instanceof gh ? "menu" : Q instanceof ts ? "race" : Q instanceof Rf ? "replay" : "other",
+                toMenu: () => M(!1, null)
+            };
             h.setAnimationLoop(function(e) {
                 const t = Math.max(e - J, 0) / 1e3;
                 J = e, Q.update(t), k.update(t);
