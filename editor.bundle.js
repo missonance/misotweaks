@@ -91,7 +91,7 @@
         class EditorOrbitControls extends OrbitControls {
             constructor(t, e) {
                 super(t, e),
-                this.screenSpacePanning = !1,
+                this.screenSpacePanning = !0,
                 this.mouseButtons = {
                     LEFT: THREE.MOUSE.PAN,
                     MIDDLE: THREE.MOUSE.DOLLY,
@@ -2353,7 +2353,7 @@
                 const _hUI = get(this, editor_heightSelectorUI, "f");
                 if (_hUI && _hUI.partCountEl) {
                     const _b = get(this, editor_track, "f").getBounds();
-                    const _n = get(this, editor_track, "f").getPartsWithin(_b.min.x, -1000, _b.min.y, _b.max.x, 1000, _b.max.y).length;
+                    const _n = (get(this, editor_track, "f").__mpPartCount ?? get(this, editor_track, "f").getPartsWithin(_b.min.x, -1000, _b.min.y, _b.max.x, 1000, _b.max.y).length);
                     _hUI.partCountEl.textContent = "Parts: " + _n;
                 }
             } catch(_e) {}
@@ -2674,6 +2674,7 @@
                 }
                 ), "f")),
                 n.canvas.addEventListener("click", set(this, editor_onClick, ( () => {
+                    if (!get(this, Ft, "m", isKeyboardInputActive).call(this)) return;
                     if (get(this, editor_inputManager, "f").touchEnabled && null != get(this, editor_lastTouchTimestamp, "f") && Date.now() - get(this, editor_lastTouchTimestamp, "f") < 200 && (set(this, editor_lastTouchTimestamp, null, "f"),
                     set(this, editor_isTapPending, !0, "f")),
                     get(this, editor_isFillMode, "f")) {
@@ -2788,7 +2789,7 @@
                 window.addEventListener("keyup", set(this, editor_onKeyUp, (t => {
                     f.checkKeyBinding(t, KeyBind.EditorHeightModifier) && (set(this, editor_isHeightModifierHeld, !1, "f"),
                     get(this, editor_orbitControls, "f").enableZoom = !0),
-                    t.ctrlKey || (f.checkKeyBinding(t, KeyBind.EditorDelete) && set(this, editor_isDeleteKeyHeld, !1, "f"),
+                    t.ctrlKey || t.metaKey || (f.checkKeyBinding(t, KeyBind.EditorDelete) && set(this, editor_isDeleteKeyHeld, !1, "f"),
                     f.checkKeyBinding(t, KeyBind.EditorMoveForwards) && set(this, editor_keyForward, !1, "f"),
                     f.checkKeyBinding(t, KeyBind.EditorMoveRight) && set(this, editor_keyRight, !1, "f"),
                     f.checkKeyBinding(t, KeyBind.EditorMoveBackwards) && set(this, editor_keyBackward, !1, "f"),
@@ -3681,7 +3682,7 @@
                 get(this, editor_checkpointLabels3D, "f")?.dispose(),
                 set(this, editor_checkpointLabels3D, new N(get(this, editor_renderer, "f")), "f"),
                 get(this, editor_checkpointLabels3D, "f").refresh(get(this, editor_track, "f")),
-                (() => { try { const _hUI = get(this, editor_heightSelectorUI, "f"); if (_hUI && _hUI.partCountEl) { const _b = get(this, editor_track, "f").getBounds(); const _n = get(this, editor_track, "f").getPartsWithin(_b.min.x, -1000, _b.min.y, _b.max.x, 1000, _b.max.y).length; _hUI.partCountEl.textContent = "Parts: " + _n; } } catch(_e) {} })(),
+                (() => { try { const _hUI = get(this, editor_heightSelectorUI, "f"); if (_hUI && _hUI.partCountEl) { const _b = get(this, editor_track, "f").getBounds(); const _n = (get(this, editor_track, "f").__mpPartCount ?? get(this, editor_track, "f").getPartsWithin(_b.min.x, -1000, _b.min.y, _b.max.x, 1000, _b.max.y).length); _hUI.partCountEl.textContent = "Parts: " + _n; } } catch(_e) {} })(),
                 get(this, editor_sideToolbar, "f").show(),
                 get(this, editor_containerElement, "f").className = "editor-ui",
                 

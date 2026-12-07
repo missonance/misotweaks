@@ -1,3 +1,67 @@
+/* MisoTweaks Performance (built in): helpers used by the drawing and HUD code below. */
+(() => {
+    const ids = new WeakMap, lists = {};
+    let nextId = 1, chunk = 512;
+    try {
+        const v = parseInt(localStorage.getItem("misoPerfChunk"), 10);
+        v >= 8 && v <= 4096 && (chunk = v);
+    } catch (e) {}
+    window.__misoPerf = window.__misoPerf || {
+        version: "built-in",
+        chunk, // track mesh chunk size in cells (the game used 32)
+        fullRebuild: !1, // true: rebuild every track mesh on each change (for comparing)
+        // Shows the text s in el as one span per character, reusing the spans.
+        setChars(el, s) {
+            el.firstChild && 1 !== el.firstChild.nodeType && (el.textContent = "");
+            const kids = el.children, n = kids.length;
+            for (let i = 0; i < s.length; i++) {
+                const ch = s[i];
+                if (i < n) {
+                    const k = kids[i];
+                    k.firstChild ? k.firstChild.data !== ch && (k.firstChild.data = ch) : k.textContent = ch;
+                } else {
+                    const k = document.createElement("span");
+                    k.textContent = ch, el.appendChild(k);
+                }
+            }
+            for (let i = n - 1; i >= s.length; i--) el.removeChild(kids[i]);
+        },
+        // First element with the class (a live list: no page search per call).
+        first(cls) {
+            return (lists[cls] || (lists[cls] = document.getElementsByClassName(cls)))[0];
+        },
+        // Is there an element with class cls that also has all the other classes?
+        anyWith(cls, ...more) {
+            const l = lists[cls] || (lists[cls] = document.getElementsByClassName(cls));
+            for (let i = 0; i < l.length; i++) if (more.every(m => l[i].classList.contains(m))) return !0;
+            return !1;
+        },
+        // A geometry that shares src's buffers. three.js caches vertex setup per geometry, so
+        // each instanced mesh drawing the same part with its own instance buffer needs its own.
+        geoView(src, THREE) {
+            const g = new THREE.BufferGeometry;
+            g.index = src.index;
+            for (const k in src.attributes) g.attributes[k] = src.attributes[k];
+            g.morphAttributes = src.morphAttributes, g.morphTargetsRelative = src.morphTargetsRelative;
+            for (const gr of src.groups) g.groups.push(Object.assign({}, gr));
+            g.drawRange.start = src.drawRange.start, g.drawRange.count = src.drawRange.count;
+            src.boundingBox && (g.boundingBox = src.boundingBox.clone()), src.boundingSphere && (g.boundingSphere = src.boundingSphere.clone());
+            g.userData.__mpView = !0;
+            return g;
+        },
+        // Frees a view's cached vertex setup without deleting the shared buffers.
+        freeView(g) {
+            if (!g || !g.userData || !g.userData.__mpView || g.userData.__mpFreed) return;
+            g.userData.__mpFreed = !0, g.index = null, g.attributes = {}, g.morphAttributes = {}, g.dispose();
+        },
+        // A number that stays the same for the same object.
+        id(o) {
+            if (!o || "object" != typeof o) return 0;
+            let v = ids.get(o);
+            return v || ids.set(o, v = nextId++), v;
+        }
+    };
+})();
 window.polytrackModConfiguration = {
     modName: "MisoTweaks",
     author: "missonance"
@@ -1019,9 +1083,17 @@ window.polytrackModConfiguration = {
     function _isUsableClip(c) {
         return c && typeof c === "object" && c.id && c.recordingBytes != null && Number.isFinite(c.frames);
     }
-    // Everything stored under miso_clips, also entries the menu cannot use
-    // (they are written back unchanged, never dropped). null if the stored
-    // text cannot be read: then nothing is written, so nothing is lost.
+    // Clips are kept by clips-store.js: IndexedDB, moved there from localStorage "miso_clips"
+    // without dropping any entry, with optional sync across devices. If that file is missing
+    // (an older index.html still cached), it is loaded now and localStorage is used meanwhile;
+    // the store merges anything written there when it starts.
+    window.__misoClipsV2 = !0;
+    window.__misoClipStore && window.__misoClipStore.start && window.__misoClipStore.start();
+    const _clipStore = () => window.__misoClipStore || null;
+    if (!window.__misoClipStore && !document.querySelector('script[src="clips-store.js"]')) {
+        const sc = document.createElement("script");
+        sc.src = "clips-store.js", document.head.appendChild(sc);
+    }
     function _readStoredClips() {
         let raw;
         try {
@@ -1048,14 +1120,16 @@ window.polytrackModConfiguration = {
         }
     }
     function getAllClips() {
-        return (_readStoredClips() || []).filter(_isUsableClip);
+        const st = _clipStore();
+        return (st ? st.list() : _readStoredClips() || []).filter(_isUsableClip);
     }
-    // Replaces the stored clips with exactly this list (kept for other code;
-    // the functions below change only the clips they are about).
     function saveAllClips(clips) {
-        return _writeStoredClips(clips);
+        const st = _clipStore();
+        return st ? st.replaceAll(clips) : _writeStoredClips(clips);
     }
     function localAddClip(clip) {
+        const st = _clipStore();
+        if (st) return st.add(clip);
         const stored = _readStoredClips();
         if (!stored) return false;
         let id = clip.id;
@@ -1065,8 +1139,16 @@ window.polytrackModConfiguration = {
         stored.push(clip);
         return _writeStoredClips(stored);
     }
+    function localAddClips(clips) {
+        const st = _clipStore();
+        if (st) return st.addMany(clips);
+        for (const c of clips) if (!localAddClip(c)) return false;
+        return true;
+    }
     // Deletes the usable clips with these ids; everything else stays as it is.
     function localDeleteClips(ids) {
+        const st = _clipStore();
+        if (st) return st.remove(ids);
         const stored = _readStoredClips();
         if (!stored) return false;
         return _writeStoredClips(stored.filter(c => !(_isUsableClip(c) && ids.has(c.id))));
@@ -1075,6 +1157,8 @@ window.polytrackModConfiguration = {
         return localDeleteClips(new Set([ id ]));
     }
     function localRenameClip(id, newName) {
+        const st = _clipStore();
+        if (st) return st.rename(id, newName);
         const stored = _readStoredClips();
         if (!stored) return false;
         const clip = stored.find(c => _isUsableClip(c) && c.id === id);
@@ -1082,6 +1166,18 @@ window.polytrackModConfiguration = {
         clip.name = newName;
         return _writeStoredClips(stored);
     }
+    function _clipsVersion() {
+        const st = _clipStore();
+        if (st) return st.version;
+        try {
+            return "raw:" + localStorage.getItem(CLIPS_STORAGE_KEY);
+        } catch (e) {
+            return "raw:";
+        }
+    }
+    const _clipsLoading = () => !!_clipStore() && !_clipStore().isReady();
+    // Same map, time, car and inputs: the same run.
+    const _sameRun = (a, b) => (a.trackId || "") === (b.trackId || "") && a.frames === b.frames && (a.carStyle || "") === (b.carStyle || "") && _clipRecordingBytes(a).join() === _clipRecordingBytes(b).join();
     function toClipExport(clip) {
         const pako = window.__clipPako?.Ay ?? window.__clipPako;
         const nameBytes = (new TextEncoder).encode(clip.name ?? "");
@@ -1276,6 +1372,7 @@ window.polytrackModConfiguration = {
             });
         }
         if (!opponents.length) return;
+        if (_clipWatchBatches) _clipWatchBatches.batches[_clipWatchBatches.index] === clips ? _clipWatchBatches.armed = true : _clipWatchBatches = null;
         watchingClip = true;
         watchClipFunction(opponents);
     }
@@ -1359,6 +1456,50 @@ window.polytrackModConfiguration = {
         ta.focus();
         if (!inputCallback) ta.select();
     }
+    // A text file with one clip code per line ("#" lines are comments).
+    function _downloadClips(clips, title) {
+        const lines = [ "# MisoTweaks clips: " + title, "# Import: Clips menu > Import > Open file (or paste these lines)." ];
+        for (const c of clips) lines.push(toClipExport(c));
+        const blob = new Blob([ lines.join("\n") + "\n" ], {
+            type: "text/plain"
+        });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob), a.download = title.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 120) + ".txt";
+        document.body.appendChild(a), a.click(), a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1e4);
+    }
+    // Paste one or more clip codes, or open a file of them.
+    function _openClipImportBox(onText) {
+        injectClipCSS();
+        const bg = document.createElement("div");
+        bg.className = "clip-box-bg";
+        const box = document.createElement("div");
+        box.className = "clip-box";
+        const ta = document.createElement("textarea");
+        ta.placeholder = "Paste clip codes here (one or more), or open a file.";
+        const row = document.createElement("div");
+        row.className = "clip-box-buttons";
+        const mk = (label, icon) => {
+            const b = document.createElement("button");
+            b.className = "button", b.innerHTML = '<img class="button-icon" src="images/' + icon + '.svg"> ', b.append(label);
+            return b;
+        };
+        const ok = mk("OK", "apply"), file = mk("Open file", "import"), cancel = mk("Cancel", "back");
+        const input = document.createElement("input");
+        input.type = "file", input.accept = ".txt,text/plain", input.multiple = !0, input.style.display = "none";
+        file.addEventListener("click", () => input.click());
+        input.addEventListener("change", async () => {
+            const texts = [];
+            for (const f of input.files) texts.push(await f.text());
+            bg.remove(), onText(texts.join("\n"));
+        });
+        ok.addEventListener("click", () => {
+            bg.remove(), onText(ta.value.trim());
+        });
+        cancel.addEventListener("click", () => bg.remove());
+        row.append(ok, file, cancel, input), box.append(ta, row), bg.appendChild(box), document.body.appendChild(bg);
+        ta.focus();
+    }
     // ------------------------------------------------------------ clips menu
     // Clips are grouped into one folder per map. Only the rows on screen exist
     // (a virtual list), map names come from one lookup table, and the clips
@@ -1374,15 +1515,12 @@ window.polytrackModConfiguration = {
     };
     // Maps that are gone or were replaced: their clips keep a readable folder name.
     const OLD_TRACK_NAMES = new Map([ [ "b3ebc0effd774ddfb625debd8deee79ddebb2769dadcd362f22f767485dc31cb", "Natsu (old version)" ], [ "cad05ca9fb4b1d15b35dc752c3df26d8de422639f65e1041c018b841f641a21a", "Dinruth (removed)" ], [ "5aafb733c264d51b09beedc7bd7eabb5e65bdded338980fcb14ae5ce36955572", "Asguardia (removed)" ] ]);
-    let _clipCache = null; // { raw, clips }
+    let _clipCache = null; // { version, clips }
     function _menuClips() {
-        let raw = null;
-        try {
-            raw = localStorage.getItem(CLIPS_STORAGE_KEY);
-        } catch (e) {}
-        if (_clipCache && _clipCache.raw === raw) return _clipCache.clips;
+        const version = _clipsVersion();
+        if (_clipCache && _clipCache.version === version) return _clipCache.clips;
         _clipCache = {
-            raw: raw,
+            version: version,
             clips: getAllClips()
         };
         return _clipCache.clips;
@@ -1506,6 +1644,34 @@ window.polytrackModConfiguration = {
         };
     }
     const MAX_CLIPS_WATCHED_TOGETHER = 100;
+    // Watch all with more clips than that: batches of 100, fastest first. Each replay keeps
+    // every car's state for every millisecond, so hundreds at once run out of memory.
+    let _clipWatchBatches = null; // {batches, index, armed}
+    window.__misoClipBatch = {
+        // Read once by the replay's time bar when it is built: is this replay a batch?
+        take() {
+            const b = _clipWatchBatches;
+            if (!b || !b.armed) return null;
+            b.armed = false;
+            const next = b.batches[b.index + 1];
+            return {
+                index: b.index,
+                count: b.batches.length,
+                next: next ? next.length : 0
+            };
+        },
+        next() {
+            const b = _clipWatchBatches;
+            const game = window.__misoGame;
+            if (!b || b.index + 1 >= b.batches.length || !game) return;
+            const clips = b.batches[++b.index];
+            const before = game.state();
+            game.toMenu();
+            _waitFor(() => game.state() !== before && _onMainMenu(), 1e4).then(ok => {
+                if (ok) _startWatchFromMenu(clips); else alert("Could not get back to the main menu to play the next clips. Open them from the Clips button there.");
+            });
+        }
+    };
     let _clipsMenu = null; // the open menu, or null
     let _pendingClipWatch = null; // clips to watch once the main menu's Clips button runs
     function _clipsMenuButton(label, icon, extraClass) {
@@ -1542,6 +1708,8 @@ window.polytrackModConfiguration = {
         toolbar.className = "mcm-toolbar";
         const mapBack = _clipsMenuButton("Maps", "back");
         const watchAll = _clipsMenuButton("Watch all", "play");
+        const exportMap = _clipsMenuButton("Export map", "share");
+        exportMap.title = "Save every clip of this map to a file";
         const sortBtn = _clipsMenuButton("", null);
         sortBtn.title = "Sort order (click to change)";
         const count = document.createElement("span");
@@ -1552,7 +1720,7 @@ window.polytrackModConfiguration = {
         search.type = "search";
         search.autocomplete = "off";
         search.spellcheck = false;
-        toolbar.append(mapBack, watchAll, sortBtn, count, clearSel, search);
+        toolbar.append(mapBack, watchAll, exportMap, sortBtn, count, clearSel, search);
         const folderScroller = document.createElement("div");
         folderScroller.className = "mcm-scroller";
         const clipScroller = document.createElement("div");
@@ -1695,6 +1863,7 @@ window.polytrackModConfiguration = {
             clipScroller.style.display = inFolder ? "" : "none";
             mapBack.style.display = inFolder ? "" : "none";
             watchAll.style.display = inFolder ? "" : "none";
+            exportMap.style.display = inFolder ? "" : "none";
             sortBtn.style.display = inFolder ? "" : "none";
             heading.textContent = inFolder ? active.name : "Your Clips (" + clipCount + ")";
             search.placeholder = inFolder ? "Search clips…" : "Search maps…";
@@ -1708,7 +1877,7 @@ window.polytrackModConfiguration = {
             } else {
                 const items = folderItems();
                 folderList.set(items, false);
-                setEmpty(folderScroller, items.length ? "" : clipCount ? "No maps match your search." : "No saved clips yet.");
+                setEmpty(folderScroller, items.length ? "" : clipCount ? "No maps match your search." : _clipsLoading() ? "Loading clips…" : "No saved clips yet.");
             }
             updateSelectionUi();
         }
@@ -1728,7 +1897,8 @@ window.polytrackModConfiguration = {
             count.textContent = selected.size + " selected";
             clearSel.style.display = selected.size ? "" : "none";
             const one = selected.size === 1;
-            exportBtn.classList.toggle("mcm-disabled", !one);
+            exportBtn.classList.toggle("mcm-disabled", !selected.size);
+            exportBtn.setLabel(selected.size > 1 ? "Export " + selected.size : "Export");
             renameBtn.classList.toggle("mcm-disabled", !one);
             deleteBtn.classList.toggle("mcm-disabled", !selected.size);
             let sameTrack = selected.size > 0;
@@ -1909,25 +2079,42 @@ window.polytrackModConfiguration = {
                 return;
             }
             if (clips.length > 1) {
-                alert("Please select only one clip to export.");
+                _downloadClips(clips, (active ? active.name : "MisoTweaks") + " - " + clips.length + " clips");
                 return;
             }
             createBoxDisplay(toClipExport(clips[0]));
         });
+        exportMap.addEventListener("click", () => {
+            if (active && active.clips.length) _downloadClips(active.clips, active.name + " - " + active.clips.length + " clips");
+        });
         importBtn.addEventListener("click", () => {
-            createBoxDisplay("", code => {
-                if (!code) return;
-                const decoded = fromClipExport(code);
-                if (!decoded) {
-                    alert("Invalid clip code.");
+            _openClipImportBox(text => {
+                const codes = text.split(/\r?\n/).filter(l => !l.trim().startsWith("#")).join("\n").split(/\s+/).filter(Boolean);
+                if (!codes.length) return;
+                const decoded = [];
+                let bad = 0, dup = 0;
+                const have = getAllClips();
+                const now = Date.now();
+                for (const code of codes) {
+                    const clip = fromClipExport(code);
+                    if (!clip || !Number.isSafeInteger(clip.frames) || clip.frames < 1) {
+                        bad++;
+                        continue;
+                    }
+                    if (have.some(c => _sameRun(c, clip)) || decoded.some(c => _sameRun(c, clip))) {
+                        dup++;
+                        continue;
+                    }
+                    clip.id = "clip_" + now + (decoded.length ? "_" + decoded.length : "");
+                    clip.name = clip.name || "Imported clip";
+                    clip.createdAt = now + decoded.length;
+                    decoded.push(clip);
+                }
+                if (decoded.length && !localAddClips(decoded)) {
+                    alert("Failed to save the imported clips: storage is full.");
                     return;
                 }
-                decoded.id = "clip_" + Date.now();
-                decoded.name = decoded.name || "Imported clip";
-                if (!localAddClip(decoded)) {
-                    alert("Failed to save imported clip: storage is full.");
-                    return;
-                }
+                if (codes.length > 1 || bad || dup) alert("Imported " + decoded.length + (decoded.length === 1 ? " clip." : " clips.") + (dup ? "\n" + dup + " already saved (skipped)." : "") + (bad ? "\n" + bad + " invalid code" + (bad === 1 ? "" : "s") + " (skipped)." : ""));
                 reindex();
             });
         });
@@ -1981,11 +2168,18 @@ window.polytrackModConfiguration = {
                 alert("These clip(s) are for a track that isn't in your track list right now (" + (OLD_TRACK_NAMES.get(trackId) || trackId) + "). Open that track yourself, then try watching the clip(s) again.");
                 return;
             }
-            // Several hundred replays at once crash the physics engine.
+            // Several hundred replays at once crash the game: watch them in batches.
             if (clips.length > MAX_CLIPS_WATCHED_TOGETHER) {
-                if (!confirm("Watch the " + MAX_CLIPS_WATCHED_TOGETHER + " fastest of these " + clips.length + " clips? More than " + MAX_CLIPS_WATCHED_TOGETHER + " at once can crash the game.")) return;
-                clips = clips.slice().sort((a, b) => a.frames - b.frames).slice(0, MAX_CLIPS_WATCHED_TOGETHER);
-            }
+                const sorted = clips.slice().sort((a, b) => a.frames - b.frames), batches = [];
+                for (let i = 0; i < sorted.length; i += MAX_CLIPS_WATCHED_TOGETHER) batches.push(sorted.slice(i, i + MAX_CLIPS_WATCHED_TOGETHER));
+                if (!confirm("Watch these " + clips.length + " clips in " + batches.length + " batches of up to " + MAX_CLIPS_WATCHED_TOGETHER + ", fastest first?\n\nMore than " + MAX_CLIPS_WATCHED_TOGETHER + " at once can crash the game. The \"Next\" button at the bottom of the replay loads the next batch.")) return;
+                _clipWatchBatches = {
+                    batches: batches,
+                    index: 0,
+                    armed: false
+                };
+                clips = batches[0];
+            } else _clipWatchBatches = null;
             if (fromNativeButton) {
                 // Same as the old Watch: the main menu is already hidden.
                 close(false);
@@ -2167,6 +2361,14 @@ window.polytrackModConfiguration = {
     window.addEventListener("storage", ev => {
         if (_clipsMenu && (!ev.key || ev.key === CLIPS_STORAGE_KEY)) _clipsMenu.reindex();
     });
+    // Clips loaded, changed in another tab, or arrived through sync.
+    (function hookStore(tries) {
+        const st = _clipStore();
+        if (st) return void st.onChange(() => {
+            _clipsMenu && _clipsMenu.reindex();
+        });
+        tries < 100 && setTimeout(() => hookStore(tries + 1), 100);
+    })(0);
     // Read the clips while the game idles, so the first open is instant.
     window.addEventListener("load", () => setTimeout(() => {
         const warm = () => {
@@ -2429,6 +2631,7 @@ window.polytrackModConfiguration = {
         if (focused && (focused.tagName === "INPUT" || focused.tagName === "TEXTAREA" || focused.isContentEditable)) return;
         if (window.__misoClipKeyBindCapturing) return;
         if (typeof window.__misoInRun === "function" && !window.__misoInRun()) return;
+        if (typeof window.__misoSpectatorOn === "function" && window.__misoSpectatorOn()) return;
         if (e.code === getClipKeyBind() && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
             createClip();
         }
@@ -3089,6 +3292,7 @@ window.polytrackModConfiguration = {
                 F: () => u
             });
             var THREE = __webpack_require__(4922), VisualCar = __webpack_require__(4078).A, RenderManager = __webpack_require__(2825).A, SunDirection = __webpack_require__(7680).A;
+            window.__misoCarKit = { THREE, VisualCar, RenderManager, SunDirection };
             let o = null, l = null, c = null, h = null, d = null;
             async function u(e, t, n) {
                 for (;null != d; ) await d;
@@ -7223,7 +7427,7 @@ window.polytrackModConfiguration = {
                     }, "f"));
                 }
                 dispose() {
-                    l.set(this, Fe, !0, "f"), l.get(this, G, "m", Oe).call(this), l.get(this, Ae, "f").scene.remove(l.get(this, X, "f").camera), 
+                    window.__misoLooks && window.__misoLooks.untag(this), l.set(this, Fe, !0, "f"), l.get(this, G, "m", Oe).call(this), l.get(this, Ae, "f").scene.remove(l.get(this, X, "f").camera), 
                     l.get(this, Ae, "f").scene.remove(l.get(this, Y, "f").camera), l.get(this, De, "f")?.dispose();
                     for (const e of l.get(this, Le, "f")) e.dispose();
                     l.get(this, Le, "f").length = 0, null != l.get(this, be, "f") && (l.get(this, be, "f").geometry.dispose(), 
@@ -7244,6 +7448,15 @@ window.polytrackModConfiguration = {
                 }
                 addFinishCallback(e) {
                     l.get(this, pe, "f").push(e);
+                }
+                __mtParts() {
+                    return { chassis: l.get(this, we, "f"), group: l.get(this, ve, "f"), render: l.get(this, Ae, "f"), state: l.get(this, ie, "f") };
+                }
+                __mtRedrawTag() {
+                    null != l.get(this, ye, "f") && l.get(this, G, "m", We).call(this);
+                }
+                static get __mtCarStyle() {
+                    return S.A;
                 }
                 getChassisMatrix() {
                     return l.get(this, we, "f").matrix;
@@ -7322,6 +7535,7 @@ window.polytrackModConfiguration = {
                 }
                 setCarStyle(e) {
                     if (!l.get(this, Ce, "f").equals(e)) {
+                        this.__mpOpacity = void 0;
                         if (e.pattern != l.get(this, Ce, "f").pattern && (l.get(this, Te, "f").dispose(), 
                         l.set(this, Te, l.get(F, F, "m", He).call(F, l.get(this, Ae, "f"), e.pattern), "f"), 
                         l.get(this, Me, "f").value = l.get(this, Te, "f")), e.rims != l.get(this, Ce, "f").rims) for (let t = 0; t < l.get(this, ke, "f").length; t++) {
@@ -7345,6 +7559,8 @@ window.polytrackModConfiguration = {
                     }
                 }
                 setOpacity(e) {
+                    if (this.__mpOpacity === e) return;
+                    this.__mpOpacity = e;
                     l.get(this, ve, "f").traverse(t => {
                         if (t instanceof THREE.Mesh) {
                             let n;
@@ -7428,7 +7644,7 @@ window.polytrackModConfiguration = {
                             null != e && d < r && 0 == l.get(this, ze, "f")[i] && l.get(this, Le, "f")[i].spawn(new THREE.Vector3(s.x, s.y, s.z), n, new THREE.Vector3(e.position.x, e.position.y, e.position.z), new THREE.Vector3(e.normal.x, e.normal.y, e.normal.z));
                         }
                     }
-                    l.get(this, G, "m", it).call(this, l.get(this, ie, "f").brakeLightEnabled);
+                    window.__misoLooks && window.__misoLooks.update(this, e), l.get(this, G, "m", it).call(this, l.get(this, ie, "f").brakeLightEnabled);
                 }
                 updateCameras(e) {
                     if (null == l.get(this, ie, "f").finishFrames) {
@@ -7540,7 +7756,7 @@ window.polytrackModConfiguration = {
                             });
                         }
                         t.fillStyle = "rgba(0,0,0,0.4)", t.fillRect(0, 0, e.width, e.height), t.fillStyle = "rgba(255,255,255,0.9)", 
-                        t.font = i, t.fillText(l.get(this, ye, "f").name, 10 + r + a, n - 5);
+                        t.font = i, window.__misoLooks && window.__misoLooks.drawName(t, this, l.get(this, ye, "f").name, 10 + r + a, n - 5) || t.fillText(l.get(this, ye, "f").name, 10 + r + a, n - 5);
                         const o = new THREE.Texture(e);
                         o.needsUpdate = !0;
                         const h = .4, d = h * e.width / e.height, u = new THREE.PlaneGeometry(d, h), p = new THREE.MeshBasicMaterial({
@@ -7881,8 +8097,104 @@ window.polytrackModConfiguration = {
             A.domAPI = o(), A.insertStyleElement = p();
             a()(m.A, A);
             m.A && m.A.locals && m.A.locals;
-            var v, y, b, w, x, S, k, E, T, M, _, C, R, P, I, L, U, z, N, D, B, G, F, O, W, V, H, j, K, q, Q, J, X = n(5839), TrackExportUI = n(579).A, TrackEnvironment = n(5169).A;
-            let $ = null, ee = 0, te = 0, ne = 0;
+            var v, y, b, w, x, S, k, E, T, M, _, C, R, P, I, L, U, z, N, D, B, G, F, O, W, V, H, j, K, q, Q, J, X = n(5839), TrackExportUI = n(579).A, TrackEnvironment = n(5169).A, n_TrackData = n(8438);
+            let $ = null, ee = 0, te = 0, ne = 0, _mtCommTab = null, _mtTotwPromise = null, _mtTotwTimer = null, _mtTotwNode = null, _mtTotwReload = !0;
+            const _mtTotwRetry = 500 + Math.floor(500 * Math.random());
+            // 0.6.3: switch the visible community version tab
+            const _mtSelectCommTab = function(group) {
+                _mtCommTab = group;
+                for (const [g, tab] of this.__mtCommTabs) tab.button.classList.toggle("selected", g == group), tab.container.classList.toggle("hidden", g != group);
+            };
+            // 0.6.3: Track of the Week card at the top of the community tab
+            const _mtFillTotw = function(t) {
+                t.innerHTML = "";
+                const n = document.createElement("div");
+                _mtTotwNode = n;
+                const title = document.createElement("div");
+                title.className = "group-title", title.textContent = i.get(this, b, "f").get("Track of the Week"), t.appendChild(title);
+                null != _mtTotwTimer && (clearInterval(_mtTotwTimer), _mtTotwTimer = null);
+                const loading = document.createElement("div");
+                loading.className = "track-of-the-week-loading", t.appendChild(loading);
+                const spinner = document.createElement("div");
+                spinner.className = "loading-spinner-ui", loading.appendChild(spinner);
+                const api = window.__misoApi;
+                (_mtTotwPromise ?? (_mtTotwPromise = api ? api.getTrackOfTheWeek() : Promise.reject(new Error("No api")))).then(({current: r}) => {
+                    if (_mtTotwNode != n) return;
+                    if (null == r) {
+                        const e = document.createElement("div");
+                        e.className = "track-of-the-week-no-track", e.textContent = i.get(this, b, "f").get("There is currently no Track of the Week.") + "\n" + i.get(this, b, "f").get("Please check again later."), t.appendChild(e);
+                        return;
+                    }
+                    i.get(this, T, "f").saveTrackOfTheWeekId(r.trackId), n.className = "track track-of-the-week", t.appendChild(n);
+                    const a = document.createElement("button");
+                    a.className = "button", a.addEventListener("click", () => {
+                        i.get(this, w, "f").playUIClick(), i.get(this, M, "f").call(this, r.trackMetadata, r.environment, async () => {
+                            const code = await api.loadTrackCodeFromUrl(r.trackUrl), e = n_TrackData.A.fromExportString(code);
+                            if (null == e) throw new Error("Failed to load Track of the Week");
+                            return e.trackData;
+                        }, "community", r.trackId, r.thumbnailUrl);
+                    }), n.appendChild(a);
+                    if (null != r.coverUrl) {
+                        const e = document.createElement("img");
+                        e.crossOrigin = "anonymous", e.loading = "lazy", e.className = "cover loading", e.addEventListener("load", () => {
+                            e.classList.remove("loading");
+                        }), e.src = r.coverUrl, a.appendChild(e);
+                    } else {
+                        const e = document.createElement("div");
+                        e.className = "thumbnail-background", a.appendChild(e);
+                        const t = document.createElement("img");
+                        t.crossOrigin = "anonymous", t.loading = "lazy", t.className = "thumbnail loading", t.addEventListener("load", () => {
+                            t.classList.remove("loading");
+                        }), t.src = r.thumbnailUrl, a.appendChild(t);
+                    }
+                    const info = document.createElement("div");
+                    info.className = "track-of-the-week-info", a.appendChild(info);
+                    const o = document.createElement("div");
+                    if (o.className = "title", o.textContent = r.trackMetadata.name, info.appendChild(o), null != r.trackMetadata.author) {
+                        const e = document.createElement("div");
+                        e.className = "author", e.textContent = i.get(this, b, "f").get("By {0}", [ r.trackMetadata.author ]), info.appendChild(e);
+                    }
+                    const l = document.createElement("div");
+                    l.className = "time-remaining", info.appendChild(l);
+                    const c = () => {
+                        const n = r.clientEndTime.getTime() - Date.now();
+                        if (n <= -_mtTotwRetry && _mtTotwReload) return _mtTotwReload = !1, _mtTotwPromise = null, void _mtFillTotw.call(this, t);
+                        const a = Math.max(0, Math.floor(n / 1e3));
+                        a <= 21600 && l.classList.add("ending-soon");
+                        const s = Math.floor(a / 86400), o = Math.floor((a - 86400 * s) / 3600), c = Math.floor((a - 86400 * s - 3600 * o) / 60), h = a - 86400 * s - 3600 * o - 60 * c;
+                        l.textContent = s > 0 ? s + "d " + o + "h " + c + "m " + h + "s" : o > 0 ? o + "h " + c + "m " + h + "s" : c > 0 ? c + "m " + h + "s" : h + "s";
+                    };
+                    c(), _mtTotwTimer = setInterval(c, 1e3);
+                    const h = document.createElement("div");
+                    h.className = "date-range", h.textContent = new Date(r.endTime.getTime() - 6048e5).toLocaleDateString(void 0, {
+                        month: "short",
+                        day: "numeric"
+                    }) + " - " + r.endTime.toLocaleDateString(void 0, {
+                        month: "short",
+                        day: "numeric"
+                    }) + " " + r.endTime.toLocaleTimeString(void 0, {
+                        hour: "numeric",
+                        minute: "2-digit"
+                    }), info.appendChild(h);
+                    const d = document.createElement("div");
+                    d.className = "personal-best", info.appendChild(d);
+                    const u = i.get(this, x, "f").getRecordTime(i.get(this, k, "f").profileSlot, r.trackId), f = document.createElement("div");
+                    f.innerHTML = '<img src="images/timer.svg">';
+                    const p = document.createElement("span");
+                    null == u && (p.className = "faded"), p.textContent = X.A.formatTimeString(u), f.appendChild(p), d.appendChild(f);
+                }).catch(r => {
+                    if (console.error(r), _mtTotwNode != n) return;
+                    _mtTotwNode = null;
+                    const a = document.createElement("div");
+                    a.className = "track-of-the-week-error", a.textContent = i.get(this, b, "f").get("Error: Failed to load Track of the Week") + "\n" + i.get(this, b, "f").get("Please check your internet connection and try again"), t.appendChild(a);
+                    const s = document.createElement("button");
+                    s.className = "button", s.append(document.createTextNode(i.get(this, b, "f").get("Retry"))), s.addEventListener("click", () => {
+                        i.get(this, w, "f").playUIClick(), _mtFillTotw.call(this, t);
+                    }), a.appendChild(s), _mtTotwPromise = null;
+                }).finally(() => {
+                    loading.remove();
+                });
+            };
             y = new WeakMap, b = new WeakMap, w = new WeakMap, x = new WeakMap, S = new WeakMap, 
             k = new WeakMap, E = new WeakMap, T = new WeakMap, M = new WeakMap, _ = new WeakMap, 
             C = new WeakMap, R = new WeakMap, P = new WeakMap, I = new WeakMap, L = new WeakMap, 
@@ -8091,6 +8403,10 @@ window.polytrackModConfiguration = {
                         t = i.get(this, D, "f");
                     }
                     for (const [n, r] of t.entries()) i.get(this, B, "f").some(t => t.category == e && t.group == n && "none" != t.buttonContainer.style.display) ? r.style.display = "" : r.style.display = "none";
+                }
+                if (this.__mtCommTabs && i.get(this, B, "f").filter(e => "community" == e.category && e.group == _mtCommTab).every(e => "none" == e.buttonContainer.style.display)) for (const g of this.__mtCommTabs.keys()) if (i.get(this, B, "f").some(t => "community" == t.category && t.group == g && "none" != t.buttonContainer.style.display)) {
+                    _mtSelectCommTab.call(this, g);
+                    break;
                 }
                 if ($ ?? ($ = i.get(this, T, "f").loadTrackSelectionTab()), i.get(this, B, "f").filter(e => e.category == $).every(e => "none" == e.buttonContainer.style.display)) for (const e of [ "official", "community", "custom" ]) if (i.get(this, B, "f").some(t => t.category == e && "none" != t.buttonContainer.style.display)) {
                     i.get(this, v, "m", Q).call(this, e);
@@ -8770,7 +9086,7 @@ window.polytrackModConfiguration = {
                     i.get(this, y, "f").removeChild(i.get(this, _, "f")), window.removeEventListener("keydown", i.get(this, V, "f")), 
                     window.removeEventListener("keyup", i.get(this, H, "f")), i.get(this, F, "f")?.dispose(), 
                     i.set(this, F, null, "f"), i.get(this, S, "f").removeCustomTracksChangedListener(i.get(this, j, "f")), 
-                    i.get(this, x, "f").removeRecordChangedCallback(i.get(this, K, "f"));
+                    i.get(this, x, "f").removeRecordChangedCallback(i.get(this, K, "f")), null != _mtTotwTimer && (clearInterval(_mtTotwTimer), _mtTotwTimer = null), _mtTotwNode = null;
                 }
                 hide() {
                     i.get(this, _, "f").classList.add("hidden"), i.set(this, O, !1, "f");
@@ -8805,9 +9121,36 @@ window.polytrackModConfiguration = {
                         const n = document.createElement("div");
                         n.className = "description", n.textContent = i.get(this, b, "f").get("Community tracks are coming soon"), 
                         e.appendChild(n), i.get(this, L, "f").appendChild(e);
-                    } else i.get(this, S, "f").forEachCommunityTrack((e, t, n, r, a, s) => {
-                        i.get(this, v, "m", q).call(this, "community", t, n, r, a, e, s);
-                    });
+                    } else {
+                        const totw = document.createElement("div");
+                        totw.className = "mt-totw", i.get(this, L, "f").appendChild(totw), _mtFillTotw.call(this, totw);
+                        const groups = [];
+                        i.get(this, S, "f").forEachCommunityTrack((e, t) => {
+                            groups.includes(t) || groups.push(t);
+                        });
+                        null != _mtCommTab && groups.includes(_mtCommTab) || (_mtCommTab = groups[0] ?? null);
+                        const bar = document.createElement("div");
+                        bar.className = "image-button-container community-track-versions", i.get(this, L, "f").appendChild(bar),
+                        this.__mtCommTabs = new Map;
+                        for (const g of groups) {
+                            const btn = document.createElement("button");
+                            btn.className = "button", btn.style = "--image-url: url('images/community_tracks_" + g + ".jpg');", btn.append(document.createTextNode(g)),
+                            btn.addEventListener("click", () => {
+                                i.get(this, w, "f").playUIClick(), _mtSelectCommTab.call(this, g);
+                            }), bar.appendChild(btn);
+                            const cover = document.createElement("div");
+                            cover.className = "cover", btn.prepend(cover);
+                            const box = document.createElement("div");
+                            box.className = "community-track-group", i.get(this, L, "f").appendChild(box), i.get(this, N, "f").set(g, box),
+                            this.__mtCommTabs.set(g, {
+                                button: btn,
+                                container: box
+                            });
+                        }
+                        _mtSelectCommTab.call(this, _mtCommTab), i.get(this, S, "f").forEachCommunityTrack((e, t, n, r, a, s) => {
+                            i.get(this, v, "m", q).call(this, "community", t, n, r, a, e, s);
+                        });
+                    }
                     if (i.get(this, S, "f").isCustomTracksEmpty()) {
                         const e = document.createElement("div");
                         e.className = "empty";
@@ -14164,6 +14507,7 @@ window.polytrackModConfiguration = {
                     return this;
                 }
                 intersectsObject(e) {
+                    if (e.__mpWorldSphere) return this.intersectsSphere(e.__mpWorldSphere);
                     if (void 0 !== e.boundingSphere) null === e.boundingSphere && e.computeBoundingSphere(), 
                     Wa.copy(e.boundingSphere).applyMatrix4(e.matrixWorld); else {
                         const t = e.geometry;
@@ -18576,7 +18920,7 @@ window.polytrackModConfiguration = {
                 e[e.SpectatorSpeedModifier = 30] = "SpectatorSpeedModifier", e[e.PreviewStepForward = 31] = "PreviewStepForward", 
                 e[e.PreviewStepBack = 32] = "PreviewStepBack", e[e.EditorClearTrail = 33] = "EditorClearTrail", 
                 e[e.EditorToggleCoords = 34] = "EditorToggleCoords", e[e.ToggleGhosts = 35] = "ToggleGhosts", 
-                e[e.ToggleInputOverlay = 36] = "ToggleInputOverlay", e[e.ToggleLeaderboard = 37] = "ToggleLeaderboard";
+                e[e.ToggleInputOverlay = 36] = "ToggleInputOverlay", e[e.ToggleLeaderboard = 37] = "ToggleLeaderboard", e[e.SpectatorMoveUp = 42] = "SpectatorMoveUp", e[e.SpectatorMoveDown = 43] = "SpectatorMoveDown";
             }(i || (i = {}));
             const r = i;
         },
@@ -18805,15 +19149,12 @@ window.polytrackModConfiguration = {
                     }
                     const r = N.formatTimeString(t, !1);
                     if (r != i.get(this, L, "f")) {
-                        i.get(this, R, "f").innerHTML = "";
-                        for (const e of r) {
-                            const t = document.createElement("span");
-                            t.textContent = e, i.get(this, R, "f").appendChild(t);
-                        }
+                        window.__misoPerf.setChars(i.get(this, R, "f"), r);
                         i.set(this, L, r, "f");
                     }
+                    const _mtLive = window.GhostDelta ? window.GhostDelta.timerText(e) : null;
                     if (null != i.get(this, P, "f")) {
-                        const e = N.formatTimeString(n, !0);
+                        const e = null != _mtLive ? _mtLive.text : N.formatTimeString(n, !0);
                         if (e != i.get(this, U, "f")) {
                             i.get(this, P, "f").innerHTML = "";
                             for (let t = 0; t < e.length; ++t) {
@@ -18822,7 +19163,7 @@ window.polytrackModConfiguration = {
                             }
                             i.set(this, U, e, "f");
                         }
-                        null == n ? "small center" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small center") : n.isNegative() ? "small green" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small green") : "small red" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small red");
+                        null != _mtLive ? (_mtC => _mtC != i.get(this, P, "f").className && (i.get(this, P, "f").className = _mtC))(_mtLive.sign > 0 ? "small red" : _mtLive.sign < 0 ? "small green" : "small") : null == n ? "small center" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small center") : n.isNegative() ? "small green" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small green") : "small red" != i.get(this, P, "f").className && (i.get(this, P, "f").className = "small red");
                     }
                 }
                 set nickname(e) {
@@ -18870,7 +19211,7 @@ window.polytrackModConfiguration = {
                 A: () => o
             });
             var i = n(1601), r = n.n(i), a = n(6314), s = n.n(a)()(r());
-            s.push([ e.id, ".hint-ui {\n\tpadding: 0 280px;\n\tposition: absolute;\n\tleft: 0;\n\ttop: 150px;\n\twidth: 100%;\n\tbox-sizing: border-box;\n\ttext-align: center;\n\tcolor: #fff;\n\ttext-shadow: 2px 2px 0 #112052, 0 0 2px #000;\n\tpointer-events: none;\n\topacity: 0;\n}\n.hint-ui.show {\n\ttop: 150px;\n\topacity: 1;\n\ttransition: opacity 0.25s ease-in-out, top 0.25s ease-in-out;\n}\n.hint-ui.hide {\n\ttop: 160px;\n\topacity: 0;\n\ttransition: opacity 0.25s ease-in-out, top 0.25s ease-in-out;\n}\n\n.hint-ui > .title {\n\tfont-size: 32px;\n}\n\n.hint-ui > .subtitle {\n\tmargin: 16px 0 0 0;\n\tfont-size: 24px;\n}\n\n.hint-ui > .title > .key-binding, .hint-ui > .subtitle > .key-binding {\n\tdisplay: inline-block;\n\tpadding: 0 8px 0 8px;\n\tbackground-color: var(--surface-transparent-color);\n\tborder-radius: 4px;\n\tfont-style: normal;\n}\n", "" ]);
+            s.push([ e.id, ".hint-ui {\n\tmargin: 0 auto;\n\tpadding: 10px 20px;\n\tposition: absolute;\n\tleft: 280px;\n\tright: 280px;\n\ttop: 150px;\n\twidth: fit-content;\n\tbox-sizing: border-box;\n\tborder-radius: 8px;\n\tbackground-color: var(--surface-transparent-color);\n\ttext-align: center;\n\tcolor: #fff;\n\ttext-shadow: 2px 2px 0 #112052, 0 0 2px #000;\n\tpointer-events: none;\n\topacity: 0;\n}\n.hint-ui.show {\n\ttop: 150px;\n\topacity: 1;\n\ttransition: opacity 0.25s ease-in-out, top 0.25s ease-in-out;\n}\n.hint-ui.hide {\n\ttop: 160px;\n\topacity: 0;\n\ttransition: opacity 0.1s ease-in-out, top 0.1s ease-in-out;\n}\n\n.hint-ui > .title {\n\tfont-size: 32px;\n}\n.hint-ui > .title:empty {\n\tdisplay: none;\n}\n\n.hint-ui > .subtitle {\n\tmargin: 16px 0 0 0;\n\tfont-size: 24px;\n}\n.hint-ui > .subtitle:empty {\n\tdisplay: none;\n}\n.hint-ui > .title:empty + .subtitle {\n\tmargin: 0;\n}\n\n.hint-ui > .title > .key-binding, .hint-ui > .subtitle > .key-binding {\n\tdisplay: inline-block;\n\tmargin: 0 2px 0 6px;\n\tpadding: 0 8px;\n\tline-height: 40px;\n\tmin-width: 40px;\n\tbox-sizing: border-box;\n\tbackground-color: var(--surface-transparent-color);\n\tborder-radius: 4px;\n\tfont-style: normal;\n}\n", "" ]);
             const o = s;
         },
         6150: (e, t, n) => {
@@ -19350,7 +19691,7 @@ window.polytrackModConfiguration = {
                 A: () => o
             });
             var i = n(1601), r = n.n(i), a = n(6314), s = n.n(a)()(r());
-            s.push([ e.id, ".time-bar-ui {\n\tposition: absolute;\n\tbottom: 0;\n\tleft: 0;\n\tdisplay: flex;\n\tpadding: 0 var(--safe-area-horizontal);\n\tbox-sizing: border-box;\n\twidth: 100%;\n\tbackground-color: var(--surface-color);\n\topacity: 0.9;\n}\n\n.time-bar-ui > button {\n\tmargin: 6px;\n\tpadding: 4px 12px;\n}\n.time-bar-ui > button:not(:first-of-type) {\n\tmargin-left: 0;\n}\n.time-bar-ui > button:not(:last-of-type) {\n\tmargin-right: 0;\n}\n.time-bar-ui > button > img {\n\tmargin: 0 0 2px 0;\n\tpadding: 0;\n\tvertical-align: middle;\n\twidth: 44px;\n\theight: 44px;\n\tpointer-events: none;\n}\n\n.time-bar-ui > .bar {\n\tposition: relative;\n\tmargin: 6px 6px 6px -8px;\n\tpadding: 0;\n\tflex-grow: 1;\n\theight: 40px;\n\tbackground-color: var(--surface-secondary-color);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\ttouch-action: none;\n\tpointer-events: auto;\n}\n.time-bar-ui > .bar > div {\n\tposition: relative;\n\twidth: calc(100% - 8px);\n\theight: 100%;\n}\n.time-bar-ui > .bar > div > .unloaded-fill {\n\tposition: absolute;\n\tright: -8px;\n\ttop: 0;\n\tmargin: 0;\n\tpadding: 0;\n\theight: 100%;\n\tbackground-color: rgba(255, 255, 255, 0.1);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\twill-change: width;\n}\n.time-bar-ui > .bar > div > .fill {\n\tposition: absolute;\n\tleft: 0;\n\ttop: 0;\n\tmargin: 0;\n\tpadding: 0;\n\theight: 100%;\n\tbackground-color: #7272c2;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\twill-change: width;\n}\n.time-bar-ui > .bar > div > .dash-container {\n\tpointer-events: none;\n}\n.time-bar-ui > .bar > div > .dash-container > .dash {\n\tposition: absolute;\n\tz-index: 1;\n\tbottom: 0;\n\tmargin: 0;\n\tpadding: 0;\n\twidth: 2px;\n\theight: 25%;\n\tbackground-color: rgba(0, 0, 0, 0.25);\n}\n.time-bar-ui > .bar > div > .dash-container > .dash.long {\n\theight: 50%;\n\tbackground-color: rgba(0, 0, 0, 0.35);\n}\n.time-bar-ui > .bar > div > .dash-container > .checkpoint-dash {\n\tposition: absolute;\n\tz-index: 1;\n\tbottom: 0;\n\tmargin: 0;\n\tpadding: 0;\n\twidth: calc(8px + 2px);\n\theight: 100%;\n\tclip-path: polygon(calc(100% - 2px) 0, 100% 0, 2px 100%, 0 100%);\n\tbackground-color: #ffff00;\n}\n", "" ]);
+            s.push([ e.id, ".time-bar-ui {\n\tposition: absolute;\n\tbottom: 0;\n\tleft: 0;\n\tdisplay: flex;\n\tpadding: 0 var(--safe-area-horizontal);\n\tbox-sizing: border-box;\n\twidth: 100%;\n\tbackground-color: var(--surface-color);\n\topacity: 0.9;\n}\n\n.time-bar-ui > button {\n\tmargin: 6px;\n\tpadding: 4px 12px;\n}\n.time-bar-ui > button:not(:first-of-type) {\n\tmargin-left: 0;\n}\n.time-bar-ui > button:not(:last-of-type) {\n\tmargin-right: 0;\n}\n.time-bar-ui > button > img {\n\tmargin: 0 0 2px 0;\n\tpadding: 0;\n\tvertical-align: middle;\n\twidth: 44px;\n\theight: 44px;\n\tpointer-events: none;\n}\n\n.time-bar-ui > button.mt-next-batch {\n\tmargin: 6px 14px 6px 0;\n\tpadding: 4px 12px;\n\tfont-size: 22px;\n\twhite-space: nowrap;\n\tflex-shrink: 0;\n}\n.time-bar-ui > .mt-replay-speed {\n\tmargin: 6px 14px 6px 6px;\n\tflex-shrink: 0;\n\tdisplay: flex;\n\talign-items: center;\n\tpointer-events: auto;\n}\n.time-bar-ui > .mt-replay-speed > select {\n\theight: 52px;\n\tpadding: 0 8px;\n\tborder: 0;\n\tfont: inherit;\n\tfont-size: 24px;\n\tcolor: var(--text-color);\n\tbackground-color: var(--button-color);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tcursor: pointer;\n}\n.time-bar-ui > .mt-replay-speed > select:hover {\n\tbackground-color: var(--button-hover-color);\n}\n.time-bar-ui > .bar {\n\tposition: relative;\n\tmargin: 6px 6px 6px -8px;\n\tpadding: 0;\n\tflex-grow: 1;\n\theight: 40px;\n\tbackground-color: var(--surface-secondary-color);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\ttouch-action: none;\n\tpointer-events: auto;\n}\n.time-bar-ui > .bar > div {\n\tposition: relative;\n\twidth: calc(100% - 8px);\n\theight: 100%;\n}\n.time-bar-ui > .bar > div > .unloaded-fill {\n\tposition: absolute;\n\tright: -8px;\n\ttop: 0;\n\tmargin: 0;\n\tpadding: 0;\n\theight: 100%;\n\tbackground-color: rgba(255, 255, 255, 0.1);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\twill-change: width;\n}\n.time-bar-ui > .bar > div > .fill {\n\tposition: absolute;\n\tleft: 0;\n\ttop: 0;\n\tmargin: 0;\n\tpadding: 0;\n\theight: 100%;\n\tbackground-color: #7272c2;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\twill-change: width;\n}\n.time-bar-ui > .bar > div > .dash-container {\n\tpointer-events: none;\n}\n.time-bar-ui > .bar > div > .dash-container > .dash {\n\tposition: absolute;\n\tz-index: 1;\n\tbottom: 0;\n\tmargin: 0;\n\tpadding: 0;\n\twidth: 2px;\n\theight: 25%;\n\tbackground-color: rgba(0, 0, 0, 0.25);\n}\n.time-bar-ui > .bar > div > .dash-container > .dash.long {\n\theight: 50%;\n\tbackground-color: rgba(0, 0, 0, 0.35);\n}\n.time-bar-ui > .bar > div > .dash-container > .checkpoint-dash {\n\tposition: absolute;\n\tz-index: 1;\n\tbottom: 0;\n\tmargin: 0;\n\tpadding: 0;\n\twidth: calc(8px + 2px);\n\theight: 100%;\n\tclip-path: polygon(calc(100% - 2px) 0, 100% 0, 2px 100%, 0 100%);\n\tbackground-color: #ffff00;\n}\n", "" ]);
             const o = s;
         },
         6830: (e, t, n) => {
@@ -21787,7 +22128,7 @@ window.polytrackModConfiguration = {
                 A: () => m
             });
             var i = n(1601), r = n.n(i), a = n(6314), s = n.n(a), o = n(4417), l = n.n(o), c = new URL(n(9391), n.b), h = new URL(n(8115), n.b), d = new URL(n(2709), n.b), u = s()(r()), p = l()(c), f = l()(h), g = l()(d);
-            u.push([ e.id, `.track-selection-ui {\n\tposition: absolute;\n\tbottom: 0;\n\tdisplay: flex;\n\tflex-direction: column;\n\twidth: 100%;\n\theight: 100%;\n\toverflow: hidden;\n\ttext-align: left;\n}\n.track-selection-ui.hidden {\n\tdisplay: none;\n}\n\n.track-selection-ui > .safe-area-left {\n\tposition: absolute;\n\tleft: 0;\n\ttop: 0;\n\tz-index: 1;\n\twidth: var(--safe-area-left);\n\theight: 100%;\n\tbackground-color: var(--surface-color);\n}\n\n.track-selection-ui > .safe-area-right {\n\tposition: absolute;\n\tright: 0;\n\ttop: 0;\n\tz-index: 1;\n\twidth: var(--safe-area-right);\n\theight: 100%;\n\tbackground-color: var(--surface-color);\n}\n\n.track-selection-ui > .bar {\n\tdisplay: flex;\n\tmargin: 0;\n\tpadding: 0 var(--safe-area-right) 0 var(--safe-area-left);\n\twidth: 100%;\n\tbox-sizing: border-box;\n\tbackground-color: var(--surface-color);\n\ttext-align: left;\n\n\tpointer-events:auto;\n}\n.track-selection-ui > .bar > .button {\n\tmargin: 8px 12px;\n}\n\n.track-selection-ui > .bar > .search-bar-container {\n\tposition: relative;\n\tdisplay: flex;\n\tflex-grow: 1;\n}\n.track-selection-ui > .bar > .search-bar-container > input {\n\tmargin: 8px -10px;\n\tpadding: 0 20px;\n\tflex-grow: 1;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tcolor: var(--text-color);\n\ttext-indent: 2px; /* Without this the italic text will be cut off on the left side. */\n}\n.track-selection-ui > .bar > .search-bar-container > img {\n\tmargin: 8px -10px 8px 0;\n\tpadding: 0 16px;\n\twidth: 24px;\n\tbackground-color: var(--button-hover-color);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n\n.track-selection-ui .category-container {\n\tdisplay: flex;\n\tpadding: 0 var(--safe-area-right) 0 var(--safe-area-left);\n\tbackground-color: var(--surface-secondary-color);\n}\n.track-selection-ui .category-container > button {\n\tposition: relative;\n\tmargin: 0 -3px;\n\tpadding: 0.6em 0;\n\tflex-grow: 1;\n\tbackground-color: transparent;\n\tfont-size: 2.8vw;\n\tfont-weight: bold;\n\ttext-shadow: 2px 2px 0 #112052, 0 0 10px #000, 0 0 10px #000;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.track-selection-ui .category-container > button:first-of-type {\n\tclip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.track-selection-ui .category-container > button:last-of-type {\n\tclip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);\n}\n.track-selection-ui .category-container > button::before {\n\tcontent: "";\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-position: center;\n\tbackground-size: cover;\n\tfilter: blur(2px);\n\ttransition: filter 0.2s ease-in-out,  0.2s ease-in-out;\n}\n.track-selection-ui .category-container > button.official::before {\n\tbackground-image: url(${p});\n}\n.track-selection-ui .category-container > button.community::before {\n\tbackground-image: url(${f});\n}\n.track-selection-ui .category-container > button.custom::before {\n\tbackground-image: url(${g});\n}\n.track-selection-ui .category-container > button:hover::before {\n\tfilter: none;\n\ttransform: scale(1.1);\n}\n@media (hover: none) {\n\t.track-selection-ui .category-container > button:hover::before {\n\t\tfilter: blur(2px);\n\t\ttransform: none;\n\t}\n\n\t.track-selection-ui .category-container > button:active::before {\n\t\tfilter: none;\n\t\ttransform: scale(1.1);\n\t}\n}\n.track-selection-ui .category-container > button.selected::before {\n\tfilter: none;\n}\n.track-selection-ui .category-container > button::after {\n\tbackground-color: transparent;\n}\n.track-selection-ui .category-container > button.selected::after {\n\twidth: 100%;\n}\n\n.track-selection-ui .category-container > button > .cover {\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-color: rgba(17, 32, 82, 0.75);\n\ttransition: background-color 0.2s ease-in-out;\n}\n.track-selection-ui .category-container > button:hover > .cover {\n\tbackground-color: rgba(51, 75, 119, 0.5);\n}\n@media (hover: none) {\n\t.track-selection-ui .category-container > button:hover > .cover {\n\t\tbackground-color: rgba(17, 32, 82, 0.75);\n\t}\n}\n.track-selection-ui .category-container > button:active > .cover {\n\tbackground-color: rgba(21, 31, 65, 0.5);\n}\n.track-selection-ui .category-container > button.selected > .cover {\n\tbackground-color: transparent;\n}\n\n@media (max-width: 1150px) {\n\t.track-selection-ui .category-container > button {\n\t\tfont-size: 32.2px;\n\t}\n}\n\n.track-selection-ui .tracks-container {\n\tmargin: 0;\n\tpadding: 20px calc(60px + var(--safe-area-right)) 20px calc(60px + var(--safe-area-left));\n\tbox-sizing: border-box;\n\twidth: 100%;\n\tflex-grow: 1;\n\toverflow-y: auto;\n\tpointer-events: auto;\n\tdisplay: none;\n}\n.track-selection-ui .tracks-container.open {\n\tdisplay: block;\n}\n.track-selection-ui.with-background .tracks-container {\n\tbackground-color: var(--surface-overlay-color);\n\t-webkit-backdrop-filter: blur(4px);\n\tbackdrop-filter: blur(4px);\n}\n\n.track-selection-ui .tracks-container.no-group-containers {\n\tpadding-top: 50px;\n}\n\n.track-selection-ui .group-title.custom-folder {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.custom-folder::before {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-right: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.custom-folder.collapsed::before {\n\ttransform: rotate(-90deg);\n}\n.track-selection-ui .folder-tracks.collapsed {\n\tdisplay: none;\n}\n.track-selection-ui .group-title.community-folder {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.community-folder::before {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-right: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.community-folder.collapsed::before {\n\ttransform: rotate(-90deg);\n}\n.track-selection-ui .group-title.community-group {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.community-group::after {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-left: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.community-group.collapsed::after {\n\ttransform: rotate(-90deg);\n}\n\n.track-selection-ui .tracks-container > .empty {\n\tmargin: 100px;\n\tcolor: var(--text-color);\n\ttext-align: center;\n}\n.track-selection-ui .tracks-container > .empty > .title {\n\tfont-size: 48px;\n}\n.track-selection-ui .tracks-container > .empty > .description {\n\tmargin: 20px 0 0 0;\n\tfont-size: 32px;\n\topacity: 0.75;\n}\n\n.track-selection-ui .group-title {\n\tmargin: 0.5em 0.4em;\n\tpadding: 0;\n\tfont-size: 50px;\n\tfont-weight: normal;\n\tborder-bottom-width: 4px;\n\tborder-bottom-style: solid;\n\tcolor: var(--text-color);\n\tborder-image: linear-gradient(to right, var(--text-color), transparent) 1;\n\t\n}\n.track-selection-ui .group-title.winter {\n\tcolor: #bed8f7;\n\tborder-image: linear-gradient(to right, #bed8f7, transparent) 1;\n}\n.track-selection-ui .group-title.desert {\n\tcolor: #ede2af;\n\tborder-image: linear-gradient(to right, #ede2af, transparent) 1;\n}\n\n.track-selection-ui .group-title > img {\n\tmargin: 6px 8px;\n\twidth: 36px;\n\theight: 36px;\n\tvertical-align: bottom;\n}\n\n.track-selection-ui .tracks-container .track {\n\tposition: relative;\n\tdisplay: inline-block;\n}\n\n.track-selection-ui .tracks-container .track button {\n\tmargin: 10px;\n\tpadding: 0;\n\tcolor: var(--text-color);\n\tfont-size: 32px;\n}\n.track-selection-ui .tracks-container .track button:after {\n\tborder-bottom: none;\n}\n.track-selection-ui .tracks-container .track button:focus-visible {\n\ttext-decoration: none;\n}\n\n.track-selection-ui .track-title {\n\tmargin: 0;\n\tpadding: 4px;\n\tfont-size: 25px;\n\tbackground-color: var(--surface-secondary-color);\n}\n.track-selection-ui .tracks-container .track button:focus-visible .track-title {\n\ttext-decoration: underline;\n}\n.track-selection-ui .track-title > p {\n\tmargin: 0;\n\tpadding: 0 22px;\n\twidth: 208px;\n\tbox-sizing: border-box;\n\twhite-space: nowrap;\n\toverflow: hidden;\n\ttext-overflow: ellipsis;\n}\n\n.track-selection-ui .track > .button > canvas, .track-selection-ui .track > .button > img:not(.environment) {\n\tmargin: 0;\n\tpadding: 20px 40px;\n\twidth: 128px;\n\theight: 128px;\n\tobject-fit: contain;\n\t-webkit-filter: drop-shadow(0 0 3px #000);\n\tfilter: drop-shadow(0 0 3px #000);\n\timage-rendering: pixelated;\n\tpointer-events: none;\n}\n.track-selection-ui .track > .button > img:not(.environment) {\n\ttransition: opacity 0.25s ease-out;\n}\n.track-selection-ui .track > .button > img:not(.environment).loading {\n\topacity: 0;\n}\n\n.track-selection-ui .track .environment {\n\tposition: absolute;\n\tright: 14px;\n\tbottom: 40px;\n\twidth: 24px;\n\topacity: 0.2;\n\tpointer-events: none;\n}\n\n.track-selection-ui .record {\n\tmargin: 0;\n\tpadding: 4px;\n\tfont-size: 24px;\n\tbackground-color: var(--surface-secondary-color);\n\tcolor: var(--text-color);\n}\n\n.track-selection-ui .delete-button {\n\tposition: absolute;\n\ttop: 7px;\n\tright: 6px;\n\tmargin: 0;\n\tpadding: 0;\n\tline-height: 0;\n\tborder-radius: 2px;\n\tborder: none;\n\tbackground-color: var(--button-color);\n\n\tpointer-events: auto;\n\tcursor: pointer;\n}\n.track-selection-ui .delete-button:hover {\n\tbackground-color: var(--button-hover-color);\n}\n@media (hover: none) {\n\t.track-selection-ui .delete-button:hover {\n\t\tbackground-color: var(--button-color);\n\t}\n}\n.track-selection-ui .delete-button:active {\n\tbackground-color: var(--button-active-color);\n}\n.track-selection-ui .delete-button > img {\n\tmargin: 0;\n\tpadding: 0;\n\theight: 20px;\n\tvertical-align: top;\n\tpointer-events: none;\n}\n\n.cfm-more-btn {\n\tposition: absolute;\n\ttop: 34px;\n\tright: 6px;\n\tmargin: 0;\n\tpadding: 0;\n\tline-height: 0;\n\tborder-radius: 2px;\n\tborder: none;\n\tbackground-color: var(--button-color);\n\tpointer-events: auto;\n\tcursor: pointer;\n}\n.cfm-more-btn:hover { background-color: var(--button-hover-color); }\n.cfm-more-btn:active { background-color: var(--button-active-color); }\n\n.cfm-context-menu {\n\tz-index: 9999;\n\tbackground-color: var(--surface-color, #1a1a2e);\n\tborder: none;\n\tpadding: 4px 0;\n\tmin-width: 220px;\n\tbox-shadow: 4px 4px 0 rgba(0,0,0,0.6);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.cfm-menu-item {\n\tdisplay: block;\n\twidth: 100%;\n\tpadding: 10px 16px;\n\ttext-align: left;\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 24px;\n\tcursor: pointer;\n}\n.cfm-menu-item:hover { background-color: rgba(255,255,255,0.1); }\n.cfm-menu-hint {\n\tpadding: 10px 16px;\n\tfont-size: 20px;\n\topacity: 0.6;\n\tcolor: var(--text-color, #fff);\n}\n\n.custom-folder-manager-panel {\n\tposition: absolute;\n\ttop: 20px;\n\tright: 20px;\n\tz-index: 100;\n\tbackground-color: var(--surface-color, #1a1a2e);\n\tborder: none;\n\tpadding: 16px;\n\tmin-width: 320px;\n\tbox-shadow: 4px 4px 0 rgba(0,0,0,0.6);\n\tcolor: var(--text-color, #fff);\n\tpointer-events: auto;\n}\n.cfm-header {\n\tdisplay: flex;\n\talign-items: center;\n\tjustify-content: space-between;\n\tmargin-bottom: 12px;\n\tpadding-bottom: 8px;\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tfont-size: 30px;\n\tfont-weight: bold;\n\tfont-style: italic;\n\ttext-shadow: 2px 2px 0 #112052;\n}\n.cfm-close {\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 28px;\n\tcursor: pointer;\n\tpadding: 0 4px;\n\topacity: 0.7;\n}\n.cfm-close:hover { opacity: 1; }\n.cfm-list { margin-bottom: 12px; }\n.cfm-empty { font-size: 24px; opacity: 0.5; padding: 8px 0; }\n.cfm-row {\n\tdisplay: flex;\n\talign-items: center;\n\tgap: 8px;\n\tpadding: 6px 0;\n\tborder-bottom: 2px solid rgba(255,255,255,0.06);\n}\n.cfm-folder-name { flex: 1; font-size: 26px; }\n.cfm-btn {\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 22px;\n\tcursor: pointer;\n\tpadding: 2px 8px;\n}\n.cfm-btn:hover { background-color: rgba(255,255,255,0.1); }\n.cfm-footer {\n\tdisplay: flex;\n\tgap: 8px;\n\tmargin-top: 8px;\n}\n.cfm-input {\n\tflex: 1;\n\tpadding: 0 10px;\n\tmin-height: 44px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tborder: none;\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tbackground-color: var(--surface-secondary-color, rgba(255,255,255,0.05));\n\tcolor: var(--text-color, #fff);\n}\n.cfm-add-btn {\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-add-btn:hover { background-color: var(--button-hover-color); }\n.cfm-sort-select {\n\tmargin: 8px 0 8px 12px;\n\tpadding: 0 36px 0 24px;\n\theight: auto;\n\tmin-height: 52px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tfont-weight: bold;\n\tborder-radius: 0;\n\tborder: none;\n\t-webkit-appearance: none;\n\tappearance: none;\n\tbackground-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='white' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");\n\tbackground-repeat: no-repeat;\n\tbackground-position: calc(100% - 16px) center;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color);\n\tcursor: pointer;\n}\n.cfm-sort-select:hover { background-color: var(--button-hover-color); }\n\n\n.cfm-ms-overlay {\n\tposition: absolute;\n\tinset: 0;\n\tz-index: 3;\n\tdisplay: none;\n\tcursor: pointer;\n\tborder: 3px solid transparent;\n\tbox-sizing: border-box;\n\ttransition: border-color 0.15s, background-color 0.15s;\n}\n.tracks-container.cfm-selecting .cfm-ms-overlay {\n\tdisplay: block;\n}\n.cfm-ms-overlay.cfm-ms-checked {\n\tborder-color: var(--button-hover-color, #3a5a9a);\n\tbackground-color: rgba(60, 80, 160, 0.25);\n}\n\n\n\n.cfm-multi-bar {\n\tdisplay: flex;\n\talign-items: center;\n\tflex-wrap: wrap;\n\tgap: 0px;\n\tpadding: 8px 20px;\n\tbackground-color: var(--surface-color);\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tposition: sticky;\n\ttop: 0;\n\tz-index: 10;\n}\n.cfm-multi-info {\n\tfont-size: 26px;\n\tcolor: var(--text-color, #fff);\n\ttext-shadow: 2px 2px 0 #112052;\n\tmargin-right: 12px;\n\tfont-weight: bold;\n\tfont-style: italic;\n}\n.cfm-multi-folder-btn {\n\tmargin: 6px 4px 6px 0;\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 22px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-multi-folder-btn:hover { background-color: var(--button-hover-color); }\n.cfm-multi-folder-btn:active { background-color: var(--button-active-color); }\n.cfm-multi-remove-btn { opacity: 0.7; }\n.cfm-multi-remove-btn:hover { opacity: 1; }\n.cfm-multi-hint {\n\tfont-size: 20px;\n\topacity: 0.6;\n\tcolor: var(--text-color, #fff);\n\tfont-style: italic;\n}\n.cfm-multi-cancel-btn {\n\tmargin: 6px 0 6px auto;\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 22px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: rgba(180, 40, 40, 0.5);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-multi-cancel-btn:hover { background-color: rgba(200, 60, 60, 0.8); }\n.cfm-multi-cancel-btn:active { background-color: rgba(160, 20, 20, 0.9); }\n\n.track-selection-ui .tracks-container.compact .track button {\n\tmargin: 4px;\n}\n.track-selection-ui .tracks-container.compact .track > .button > canvas,\n.track-selection-ui .tracks-container.compact .track > .button > img:not(.environment) {\n\tpadding: 8px 16px;\n\twidth: 64px;\n\theight: 64px;\n}\n.track-selection-ui .tracks-container.compact .track-title > p {\n\twidth: 96px;\n\tpadding: 0 8px;\n\tfont-size: 18px;\n}\n.track-selection-ui .tracks-container.compact .track-title {\n\tfont-size: 18px;\n}\n.track-selection-ui .tracks-container.compact .record {\n\tdisplay: none;\n}\n.track-selection-ui .tracks-container.compact .track .environment {\n\tbottom: 20px;\n\tright: 6px;\n\twidth: 16px;\n}\n.track-selection-ui .tracks-container.compact .delete-button {\n\ttop: 3px;\n\tright: 3px;\n}\n.track-selection-ui .tracks-container.compact .cfm-more-btn {\n\ttop: 18px;\n\tright: 3px;\n}\n.track-selection-ui .track .ts-compact-btn {\n\tposition: absolute;\n\tbottom: 10px;\n\tright: 10px;\n\tmargin: 0 !important;\n\tpadding: 0;\n\twidth: 44px;\n\theight: 44px;\n\tdisplay: flex !important;\n\talign-items: center;\n\tjustify-content: center;\n\tborder: none;\n\tborder-radius: 2px;\n\tbackground-color: var(--button-color);\n\topacity: 0.6;\n\tpointer-events: auto;\n\tcursor: pointer;\n\tz-index: 2;\n\ttransition: opacity 0.15s ease;\n\tline-height: 0;\n}\n.track-selection-ui .track .ts-compact-btn:hover {\n\topacity: 1;\n\tbackground-color: var(--button-hover-color);\n}\n.track-selection-ui .track .ts-compact-btn:active {\n\tbackground-color: var(--button-active-color);\n}\n.track-selection-ui .track .ts-compact-btn svg {\n\tdisplay: block;\n\tmargin: auto;\n}\n`, "" ]);
+            u.push([ e.id, `.track-selection-ui {\n\tposition: absolute;\n\tbottom: 0;\n\tdisplay: flex;\n\tflex-direction: column;\n\twidth: 100%;\n\theight: 100%;\n\toverflow: hidden;\n\ttext-align: left;\n}\n.track-selection-ui.hidden {\n\tdisplay: none;\n}\n\n.track-selection-ui > .safe-area-left {\n\tposition: absolute;\n\tleft: 0;\n\ttop: 0;\n\tz-index: 1;\n\twidth: var(--safe-area-left);\n\theight: 100%;\n\tbackground-color: var(--surface-color);\n}\n\n.track-selection-ui > .safe-area-right {\n\tposition: absolute;\n\tright: 0;\n\ttop: 0;\n\tz-index: 1;\n\twidth: var(--safe-area-right);\n\theight: 100%;\n\tbackground-color: var(--surface-color);\n}\n\n.track-selection-ui > .bar {\n\tdisplay: flex;\n\tmargin: 0;\n\tpadding: 0 var(--safe-area-right) 0 var(--safe-area-left);\n\twidth: 100%;\n\tbox-sizing: border-box;\n\tbackground-color: var(--surface-color);\n\ttext-align: left;\n\n\tpointer-events:auto;\n}\n.track-selection-ui > .bar > .button {\n\tmargin: 8px 12px;\n}\n\n.track-selection-ui > .bar > .search-bar-container {\n\tposition: relative;\n\tdisplay: flex;\n\tflex-grow: 1;\n}\n.track-selection-ui > .bar > .search-bar-container > input {\n\tmargin: 8px -10px;\n\tpadding: 0 20px;\n\tflex-grow: 1;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tcolor: var(--text-color);\n\ttext-indent: 2px; /* Without this the italic text will be cut off on the left side. */\n}\n.track-selection-ui > .bar > .search-bar-container > img {\n\tmargin: 8px -10px 8px 0;\n\tpadding: 0 16px;\n\twidth: 24px;\n\tbackground-color: var(--button-hover-color);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n\n.track-selection-ui .category-container {\n\tdisplay: flex;\n\tpadding: 0 var(--safe-area-right) 0 var(--safe-area-left);\n\tbackground-color: var(--surface-secondary-color);\n}\n.track-selection-ui .category-container > button {\n\tposition: relative;\n\tmargin: 0 -3px;\n\tpadding: 0.6em 0;\n\tflex-grow: 1;\n\tbackground-color: transparent;\n\tfont-size: 2.8vw;\n\tfont-weight: bold;\n\ttext-shadow: 2px 2px 0 #112052, 0 0 10px #000, 0 0 10px #000;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.track-selection-ui .category-container > button:first-of-type {\n\tclip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.track-selection-ui .category-container > button:last-of-type {\n\tclip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);\n}\n.track-selection-ui .category-container > button::before {\n\tcontent: "";\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-position: center;\n\tbackground-size: cover;\n\tfilter: blur(2px);\n\ttransition: filter 0.2s ease-in-out,  0.2s ease-in-out;\n}\n.track-selection-ui .category-container > button.official::before {\n\tbackground-image: url(${p});\n}\n.track-selection-ui .category-container > button.community::before {\n\tbackground-image: url(${f});\n}\n.track-selection-ui .category-container > button.custom::before {\n\tbackground-image: url(${g});\n}\n.track-selection-ui .category-container > button:hover::before {\n\tfilter: none;\n\ttransform: scale(1.1);\n}\n@media (hover: none) {\n\t.track-selection-ui .category-container > button:hover::before {\n\t\tfilter: blur(2px);\n\t\ttransform: none;\n\t}\n\n\t.track-selection-ui .category-container > button:active::before {\n\t\tfilter: none;\n\t\ttransform: scale(1.1);\n\t}\n}\n.track-selection-ui .category-container > button.selected::before {\n\tfilter: none;\n}\n.track-selection-ui .category-container > button::after {\n\tbackground-color: transparent;\n}\n.track-selection-ui .category-container > button.selected::after {\n\twidth: 100%;\n}\n\n.track-selection-ui .category-container > button > .cover {\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-color: rgba(17, 32, 82, 0.75);\n\ttransition: background-color 0.2s ease-in-out;\n}\n.track-selection-ui .category-container > button:hover > .cover {\n\tbackground-color: rgba(51, 75, 119, 0.5);\n}\n@media (hover: none) {\n\t.track-selection-ui .category-container > button:hover > .cover {\n\t\tbackground-color: rgba(17, 32, 82, 0.75);\n\t}\n}\n.track-selection-ui .category-container > button:active > .cover {\n\tbackground-color: rgba(21, 31, 65, 0.5);\n}\n.track-selection-ui .category-container > button.selected > .cover {\n\tbackground-color: transparent;\n}\n\n@media (max-width: 1150px) {\n\t.track-selection-ui .category-container > button {\n\t\tfont-size: 32.2px;\n\t}\n}\n\n.track-selection-ui .tracks-container {\n\tmargin: 0;\n\tpadding: 20px calc(60px + var(--safe-area-right)) 20px calc(60px + var(--safe-area-left));\n\tbox-sizing: border-box;\n\twidth: 100%;\n\tflex-grow: 1;\n\toverflow-y: auto;\n\tpointer-events: auto;\n\tdisplay: none;\n}\n.track-selection-ui .tracks-container.open {\n\tdisplay: block;\n}\n.track-selection-ui.with-background .tracks-container {\n\tbackground-color: var(--surface-overlay-color);\n\t-webkit-backdrop-filter: blur(4px);\n\tbackdrop-filter: blur(4px);\n}\n\n.track-selection-ui .tracks-container.no-group-containers {\n\tpadding-top: 50px;\n}\n\n.track-selection-ui .group-title.custom-folder {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.custom-folder::before {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-right: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.custom-folder.collapsed::before {\n\ttransform: rotate(-90deg);\n}\n.track-selection-ui .folder-tracks.collapsed {\n\tdisplay: none;\n}\n.track-selection-ui .group-title.community-folder {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.community-folder::before {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-right: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.community-folder.collapsed::before {\n\ttransform: rotate(-90deg);\n}\n.track-selection-ui .group-title.community-group {\n\tcursor: pointer;\n\tuser-select: none;\n}\n.track-selection-ui .group-title.community-group::after {\n\tcontent: '▼';\n\tdisplay: inline-block;\n\tmargin-left: 16px;\n\tfont-size: 32px;\n\ttransition: transform 0.2s ease;\n}\n.track-selection-ui .group-title.community-group.collapsed::after {\n\ttransform: rotate(-90deg);\n}\n\n.track-selection-ui .tracks-container > .empty {\n\tmargin: 100px;\n\tcolor: var(--text-color);\n\ttext-align: center;\n}\n.track-selection-ui .tracks-container > .empty > .title {\n\tfont-size: 48px;\n}\n.track-selection-ui .tracks-container > .empty > .description {\n\tmargin: 20px 0 0 0;\n\tfont-size: 32px;\n\topacity: 0.75;\n}\n\n.track-selection-ui .group-title {\n\tmargin: 0.5em 0.4em;\n\tpadding: 0;\n\tfont-size: 50px;\n\tfont-weight: normal;\n\tborder-bottom-width: 4px;\n\tborder-bottom-style: solid;\n\tcolor: var(--text-color);\n\tborder-image: linear-gradient(to right, var(--text-color), transparent) 1;\n\t\n}\n.track-selection-ui .group-title.winter {\n\tcolor: #bed8f7;\n\tborder-image: linear-gradient(to right, #bed8f7, transparent) 1;\n}\n.track-selection-ui .group-title.desert {\n\tcolor: #ede2af;\n\tborder-image: linear-gradient(to right, #ede2af, transparent) 1;\n}\n\n.track-selection-ui .group-title > img {\n\tmargin: 6px 8px;\n\twidth: 36px;\n\theight: 36px;\n\tvertical-align: bottom;\n}\n\n.track-selection-ui .tracks-container .track {\n\tposition: relative;\n\tdisplay: inline-block;\n}\n\n.track-selection-ui .tracks-container .track button {\n\tmargin: 10px;\n\tpadding: 0;\n\tcolor: var(--text-color);\n\tfont-size: 32px;\n}\n.track-selection-ui .tracks-container .track button:after {\n\tborder-bottom: none;\n}\n.track-selection-ui .tracks-container .track button:focus-visible {\n\ttext-decoration: none;\n}\n\n.track-selection-ui .track-title {\n\tmargin: 0;\n\tpadding: 4px;\n\tfont-size: 25px;\n\tbackground-color: var(--surface-secondary-color);\n}\n.track-selection-ui .tracks-container .track button:focus-visible .track-title {\n\ttext-decoration: underline;\n}\n.track-selection-ui .track-title > p {\n\tmargin: 0;\n\tpadding: 0 22px;\n\twidth: 208px;\n\tbox-sizing: border-box;\n\twhite-space: nowrap;\n\toverflow: hidden;\n\ttext-overflow: ellipsis;\n}\n\n.track-selection-ui .track > .button > canvas, .track-selection-ui .track > .button > img:not(.environment) {\n\tmargin: 0;\n\tpadding: 20px 40px;\n\twidth: 128px;\n\theight: 128px;\n\tobject-fit: contain;\n\t-webkit-filter: drop-shadow(0 0 3px #000);\n\tfilter: drop-shadow(0 0 3px #000);\n\timage-rendering: pixelated;\n\tpointer-events: none;\n}\n.track-selection-ui .track > .button > img:not(.environment) {\n\ttransition: opacity 0.25s ease-out;\n}\n.track-selection-ui .track > .button > img:not(.environment).loading {\n\topacity: 0;\n}\n\n.track-selection-ui .track .environment {\n\tposition: absolute;\n\tright: 14px;\n\tbottom: 40px;\n\twidth: 24px;\n\topacity: 0.2;\n\tpointer-events: none;\n}\n\n.track-selection-ui .record {\n\tmargin: 0;\n\tpadding: 4px;\n\tfont-size: 24px;\n\tbackground-color: var(--surface-secondary-color);\n\tcolor: var(--text-color);\n}\n\n.track-selection-ui .delete-button {\n\tposition: absolute;\n\ttop: 7px;\n\tright: 6px;\n\tmargin: 0;\n\tpadding: 0;\n\tline-height: 0;\n\tborder-radius: 2px;\n\tborder: none;\n\tbackground-color: var(--button-color);\n\n\tpointer-events: auto;\n\tcursor: pointer;\n}\n.track-selection-ui .delete-button:hover {\n\tbackground-color: var(--button-hover-color);\n}\n@media (hover: none) {\n\t.track-selection-ui .delete-button:hover {\n\t\tbackground-color: var(--button-color);\n\t}\n}\n.track-selection-ui .delete-button:active {\n\tbackground-color: var(--button-active-color);\n}\n.track-selection-ui .delete-button > img {\n\tmargin: 0;\n\tpadding: 0;\n\theight: 20px;\n\tvertical-align: top;\n\tpointer-events: none;\n}\n\n.cfm-more-btn {\n\tposition: absolute;\n\ttop: 34px;\n\tright: 6px;\n\tmargin: 0;\n\tpadding: 0;\n\tline-height: 0;\n\tborder-radius: 2px;\n\tborder: none;\n\tbackground-color: var(--button-color);\n\tpointer-events: auto;\n\tcursor: pointer;\n}\n.cfm-more-btn:hover { background-color: var(--button-hover-color); }\n.cfm-more-btn:active { background-color: var(--button-active-color); }\n\n.cfm-context-menu {\n\tz-index: 9999;\n\tbackground-color: var(--surface-color, #1a1a2e);\n\tborder: none;\n\tpadding: 4px 0;\n\tmin-width: 220px;\n\tbox-shadow: 4px 4px 0 rgba(0,0,0,0.6);\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n.cfm-menu-item {\n\tdisplay: block;\n\twidth: 100%;\n\tpadding: 10px 16px;\n\ttext-align: left;\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 24px;\n\tcursor: pointer;\n}\n.cfm-menu-item:hover { background-color: rgba(255,255,255,0.1); }\n.cfm-menu-hint {\n\tpadding: 10px 16px;\n\tfont-size: 20px;\n\topacity: 0.6;\n\tcolor: var(--text-color, #fff);\n}\n\n.custom-folder-manager-panel {\n\tposition: absolute;\n\ttop: 20px;\n\tright: 20px;\n\tz-index: 100;\n\tbackground-color: var(--surface-color, #1a1a2e);\n\tborder: none;\n\tpadding: 16px;\n\tmin-width: 320px;\n\tbox-shadow: 4px 4px 0 rgba(0,0,0,0.6);\n\tcolor: var(--text-color, #fff);\n\tpointer-events: auto;\n}\n.cfm-header {\n\tdisplay: flex;\n\talign-items: center;\n\tjustify-content: space-between;\n\tmargin-bottom: 12px;\n\tpadding-bottom: 8px;\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tfont-size: 30px;\n\tfont-weight: bold;\n\tfont-style: italic;\n\ttext-shadow: 2px 2px 0 #112052;\n}\n.cfm-close {\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 28px;\n\tcursor: pointer;\n\tpadding: 0 4px;\n\topacity: 0.7;\n}\n.cfm-close:hover { opacity: 1; }\n.cfm-list { margin-bottom: 12px; }\n.cfm-empty { font-size: 24px; opacity: 0.5; padding: 8px 0; }\n.cfm-row {\n\tdisplay: flex;\n\talign-items: center;\n\tgap: 8px;\n\tpadding: 6px 0;\n\tborder-bottom: 2px solid rgba(255,255,255,0.06);\n}\n.cfm-folder-name { flex: 1; font-size: 26px; }\n.cfm-btn {\n\tbackground: none;\n\tborder: none;\n\tcolor: var(--text-color, #fff);\n\tfont-size: 22px;\n\tcursor: pointer;\n\tpadding: 2px 8px;\n}\n.cfm-btn:hover { background-color: rgba(255,255,255,0.1); }\n.cfm-footer {\n\tdisplay: flex;\n\tgap: 8px;\n\tmargin-top: 8px;\n}\n.cfm-input {\n\tflex: 1;\n\tpadding: 0 10px;\n\tmin-height: 44px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tborder: none;\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tbackground-color: var(--surface-secondary-color, rgba(255,255,255,0.05));\n\tcolor: var(--text-color, #fff);\n}\n.cfm-add-btn {\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-add-btn:hover { background-color: var(--button-hover-color); }\n.cfm-sort-select {\n\tmargin: 8px 0 8px 12px;\n\tpadding: 0 36px 0 24px;\n\theight: auto;\n\tmin-height: 52px;\n\tfont-size: 24px;\n\tfont-style: italic;\n\tfont-weight: bold;\n\tborder-radius: 0;\n\tborder: none;\n\t-webkit-appearance: none;\n\tappearance: none;\n\tbackground-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='white' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");\n\tbackground-repeat: no-repeat;\n\tbackground-position: calc(100% - 16px) center;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color);\n\tcursor: pointer;\n}\n.cfm-sort-select:hover { background-color: var(--button-hover-color); }\n\n\n.cfm-ms-overlay {\n\tposition: absolute;\n\tinset: 0;\n\tz-index: 3;\n\tdisplay: none;\n\tcursor: pointer;\n\tborder: 3px solid transparent;\n\tbox-sizing: border-box;\n\ttransition: border-color 0.15s, background-color 0.15s;\n}\n.tracks-container.cfm-selecting .cfm-ms-overlay {\n\tdisplay: block;\n}\n.cfm-ms-overlay.cfm-ms-checked {\n\tborder-color: var(--button-hover-color, #3a5a9a);\n\tbackground-color: rgba(60, 80, 160, 0.25);\n}\n\n\n\n.cfm-multi-bar {\n\tdisplay: flex;\n\talign-items: center;\n\tflex-wrap: wrap;\n\tgap: 0px;\n\tpadding: 8px 20px;\n\tbackground-color: var(--surface-color);\n\tborder-bottom: 3px solid var(--button-hover-color, #3a5a9a);\n\tposition: sticky;\n\ttop: 0;\n\tz-index: 10;\n}\n.cfm-multi-info {\n\tfont-size: 26px;\n\tcolor: var(--text-color, #fff);\n\ttext-shadow: 2px 2px 0 #112052;\n\tmargin-right: 12px;\n\tfont-weight: bold;\n\tfont-style: italic;\n}\n.cfm-multi-folder-btn {\n\tmargin: 6px 4px 6px 0;\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 22px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: var(--button-color);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-multi-folder-btn:hover { background-color: var(--button-hover-color); }\n.cfm-multi-folder-btn:active { background-color: var(--button-active-color); }\n.cfm-multi-remove-btn { opacity: 0.7; }\n.cfm-multi-remove-btn:hover { opacity: 1; }\n.cfm-multi-hint {\n\tfont-size: 20px;\n\topacity: 0.6;\n\tcolor: var(--text-color, #fff);\n\tfont-style: italic;\n}\n.cfm-multi-cancel-btn {\n\tmargin: 6px 0 6px auto;\n\tpadding: 0 14px;\n\tmin-height: 44px;\n\tfont-size: 22px;\n\tfont-style: italic;\n\tborder: none;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n\tbackground-color: rgba(180, 40, 40, 0.5);\n\tcolor: var(--text-color, #fff);\n\tcursor: pointer;\n}\n.cfm-multi-cancel-btn:hover { background-color: rgba(200, 60, 60, 0.8); }\n.cfm-multi-cancel-btn:active { background-color: rgba(160, 20, 20, 0.9); }\n\n.track-selection-ui .tracks-container.compact .track button {\n\tmargin: 4px;\n}\n.track-selection-ui .tracks-container.compact .track > .button > canvas,\n.track-selection-ui .tracks-container.compact .track > .button > img:not(.environment) {\n\tpadding: 8px 16px;\n\twidth: 64px;\n\theight: 64px;\n}\n.track-selection-ui .tracks-container.compact .track-title > p {\n\twidth: 96px;\n\tpadding: 0 8px;\n\tfont-size: 18px;\n}\n.track-selection-ui .tracks-container.compact .track-title {\n\tfont-size: 18px;\n}\n.track-selection-ui .tracks-container.compact .record {\n\tdisplay: none;\n}\n.track-selection-ui .tracks-container.compact .track .environment {\n\tbottom: 20px;\n\tright: 6px;\n\twidth: 16px;\n}\n.track-selection-ui .tracks-container.compact .delete-button {\n\ttop: 3px;\n\tright: 3px;\n}\n.track-selection-ui .tracks-container.compact .cfm-more-btn {\n\ttop: 18px;\n\tright: 3px;\n}\n.track-selection-ui .track .ts-compact-btn {\n\tposition: absolute;\n\tbottom: 10px;\n\tright: 10px;\n\tmargin: 0 !important;\n\tpadding: 0;\n\twidth: 44px;\n\theight: 44px;\n\tdisplay: flex !important;\n\talign-items: center;\n\tjustify-content: center;\n\tborder: none;\n\tborder-radius: 2px;\n\tbackground-color: var(--button-color);\n\topacity: 0.6;\n\tpointer-events: auto;\n\tcursor: pointer;\n\tz-index: 2;\n\ttransition: opacity 0.15s ease;\n\tline-height: 0;\n}\n.track-selection-ui .track .ts-compact-btn:hover {\n\topacity: 1;\n\tbackground-color: var(--button-hover-color);\n}\n.track-selection-ui .track .ts-compact-btn:active {\n\tbackground-color: var(--button-active-color);\n}\n.track-selection-ui .track .ts-compact-btn svg {\n\tdisplay: block;\n\tmargin: auto;\n}\n.track-selection-ui .image-button-container {\n\tdisplay: flex;\n\tpadding: 0 var(--safe-area-right) 0 var(--safe-area-left);\n\tbackground-color: var(--surface-secondary-color);\n}\n\n.track-selection-ui .image-button-container > button {\n\tposition: relative;\n\tmargin: 0 -3px;\n\tpadding: 0.6em 0;\n\tflex-grow: 1;\n\tbackground-color: transparent;\n\tfont-size: calc(2.8vw / var(--ui-scale-factor));\n\tfont-weight: bold;\n\ttext-shadow: 2px 2px 0 #112052, 0 0 10px #000, 0 0 10px #000;\n\tclip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n\n.track-selection-ui .image-button-container > button:first-of-type {\n\tclip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%);\n}\n\n.track-selection-ui .image-button-container > button:last-of-type {\n\tclip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);\n}\n\n.track-selection-ui .image-button-container > button::before {\n\tcontent: "";\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-position: center;\n\tbackground-size: cover;\n\tfilter: blur(2px);\n\ttransition: filter 0.2s ease-in-out,  0.2s ease-in-out;\n\tbackground-image: var(--image-url);\n}\n\n.track-selection-ui .image-button-container > button:hover::before {\n\tfilter: none;\n\ttransform: scale(1.1);\n}\n\n@media (hover: none) {\n\t.track-selection-ui .image-button-container > button:hover::before {\n\t\tfilter: blur(2px);\n\t\ttransform: none;\n\t}\n\n\t.track-selection-ui .image-button-container > button:active::before {\n\t\tfilter: none;\n\t\ttransform: scale(1.1);\n\t}\n}\n\n.track-selection-ui .image-button-container > button.selected::before {\n\tfilter: none;\n}\n\n.track-selection-ui .image-button-container > button::after {\n\tbackground-color: transparent;\n}\n\n.track-selection-ui .image-button-container > button.selected::after {\n\twidth: 100%;\n}\n\n.track-selection-ui .image-button-container > button > .cover {\n\tposition: absolute;\n\ttop: 0;\n\tleft: 0;\n\tz-index: -1;\n\twidth: 100%;\n\theight: 100%;\n\tbackground-color: rgba(17, 32, 82, 0.75);\n\ttransition: background-color 0.2s ease-in-out;\n}\n\n.track-selection-ui .image-button-container > button:hover > .cover {\n\tbackground-color: rgba(51, 75, 119, 0.5);\n}\n\n@media (hover: none) {\n\t.track-selection-ui .image-button-container > button:hover > .cover {\n\t\tbackground-color: rgba(17, 32, 82, 0.75);\n\t}\n}\n\n.track-selection-ui .image-button-container > button:active > .cover {\n\tbackground-color: rgba(21, 31, 65, 0.5);\n}\n\n.track-selection-ui .image-button-container > button.selected > .cover {\n\tbackground-color: transparent;\n}\n\n@media (max-width: 1150px) {\n\t.track-selection-ui .image-button-container > button {\n\t\tfont-size: 32.2px;\n\t}\n}\n\n.track-selection-ui .tracks-container .track:not(.track-of-the-week) button:after {\n\tborder-bottom: none;\n}\n\n.track-selection-ui .track-of-the-week-loading, .track-selection-ui .track-of-the-week-error, .track-selection-ui .track-of-the-week-no-track {\n\tdisplay: flex;\n\tflex-direction: column;\n\talign-items: center;\n\tjustify-content: center;\n\theight: 256px;\n}\n\n.track-selection-ui .track-of-the-week-error, .track-selection-ui .track-of-the-week-no-track {\n\tfont-size: 24px;\n\twhite-space: pre-wrap;\n\ttext-align: center;\n}\n\n.track-selection-ui .track-of-the-week-error {\n\tcolor: #f55;\n}\n\n.track-of-the-week-no-track {\n\tcolor: var(--text-color);\n}\n\n.track-selection-ui .track-of-the-week-error > button {\n\tmargin: 20px;\n}\n\n.track-selection-ui .track.track-of-the-week {\n\tdisplay: block;\n}\n\n.track-selection-ui .track.track-of-the-week > button {\n\tdisplay: flex;\n\twidth: 100%;\n}\n\n.track-selection-ui .track.track-of-the-week > .button > .thumbnail {\n\tpadding: 40px;\n\tflex-shrink: 0;\n\twidth: 512px;\n\theight: 256px;\n\tbox-sizing: border-box;\n\tpointer-events: none;\n}\n\n.track-selection-ui .track.track-of-the-week > .button > .thumbnail-background {\n\tposition: absolute;\n\twidth: 512px;\n\theight: 256px;\n\tbackground-color: rgba(0, 0, 0, 0.12);\n}\n\n.track-selection-ui .track.track-of-the-week > .button > .cover {\n\tpadding: 0;\n\tflex-shrink: 0;\n\twidth: 512px;\n\theight: 256px;\n\tobject-fit: cover;\n\tbackground-color: rgba(0, 0, 0, 0.1);\n\tpointer-events: none;\n\ttransition: opacity 0.25s ease-out;\n}\n\n.track-selection-ui .track.track-of-the-week > .button > .cover.loading {\n\topacity: 0;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info {\n\tpadding: 30px 40px;\n\tdisplay: flex;\n\tjustify-content: center;\n\tflex-direction: column;\n\tflex-grow: 1;\n\tmin-width: 0;\n\ttext-align: left;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .title, .track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .author, .track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .date-range, .track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .time-remaining {\n\toverflow: hidden;\n\ttext-overflow: ellipsis;\n\twhite-space: nowrap;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .title {\n\tfont-size: 48px;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .author {\n\tfont-size: 20px;\n\topacity: 0.5;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .time-remaining {\n\tmargin-top: 25px;\n\tfont-size: 28px;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .time-remaining.ending-soon {\n\tcolor: #f55;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .date-range {\n\tfont-size: 20px;\n\topacity: 0.5;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .personal-best {\n\tmargin-top: 18px;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .personal-best > div {\n\tmargin: 0;\n\tpadding: 0;\n\twidth: 100%;\n\tbox-sizing: border-box;\n\tfont-size: 26px;\n\ttext-align: left;\n\tline-height: 30px;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .personal-best > div > img {\n\tmargin: -1px 8px 1px 0;\n\twidth: 30px;\n\theight: 30px;\n\tvertical-align: top;\n}\n\n.track-selection-ui .track.track-of-the-week > button > .track-of-the-week-info > .personal-best > div > .faded {\n\topacity: 0.5;\n}\n\n.image-button-container.community-track-versions {\n\tmargin: 60px -60px 0 -60px;\n\tpadding: 0;\n}\n\n.image-button-container.community-track-versions > button {\n\tpadding: 0.3em 0;\n\tfont-size: calc(3.5vw / var(--ui-scale-factor));\n}\n\n.track-selection-ui .community-track-group {\n\tmargin: 60px 0 0 0;\n}\n\n.track-selection-ui .community-track-group.hidden {\n\tdisplay: none;\n}\n\n`, "" ]);
             const m = u;
         },
         8358: (e, t, n) => {
@@ -21876,13 +22217,13 @@ window.polytrackModConfiguration = {
                     return d.get(this, _environment, "f");
                 }
                 set environment(e) {
-                    d.set(this, r, null, "f"), d.set(this, _environment, e, "f");
+                    this.__mpSave = null, d.set(this, r, null, "f"), d.set(this, _environment, e, "f");
                 }
                 get sunDirection() {
                     return d.get(this, _sunDirection, "f").clone();
                 }
                 set sunDirection(e) {
-                    d.set(this, r, null, "f"), d.set(this, _sunDirection, e.clone(), "f");
+                    this.__mpSave = null, d.set(this, r, null, "f"), d.set(this, _sunDirection, e.clone(), "f");
                 }
                 get numberOfParts() {
                     let e = 0;
@@ -21890,7 +22231,7 @@ window.polytrackModConfiguration = {
                     return e;
                 }
                 addPart(e, t, n, i, a, s, c, h, u) {
-                    d.set(this, r, null, "f");
+                    this.__mpSave = null, d.set(this, r, null, "f");
                     const p = {
                         x: e,
                         y: t,
@@ -21958,6 +22299,9 @@ window.polytrackModConfiguration = {
                     return null;
                 }
                 toSaveString() {
+                    return this.__mpSave ?? (this.__mpSave = this.__mpRawSaveString());
+                }
+                __mpRawSaveString() {
                     const e = d.get(this, i, "m", h).call(this), t = new u.Ay.Deflate({
                         level: 9,
                         windowBits: 9,
@@ -22169,6 +22513,15 @@ window.polytrackModConfiguration = {
                     a[6] = -t.z * e.normal.y, a[10] = r - t.z * e.normal.z, a[14] = -t.z * -e.constant, 
                     a[3] = -t.w * e.normal.x, a[7] = -t.w * e.normal.y, a[11] = -t.w * e.normal.z, a[15] = r - t.w * -e.constant, 
                     this.matrix.multiplyMatrices(n, this.meshMatrix);
+                    // MisoTweaks Performance: the flattened shadow of a chunk lies inside the
+                    // projection of the chunk's box. With that sphere it is culled like any
+                    // mesh instead of being drawn every frame wherever the camera looks.
+                    if (Math.abs(a[15]) > 1e-9) {
+                        this.computeBoundingBox();
+                        const bb = this.boundingBox, box = new THREE.Box3, p = new THREE.Vector3;
+                        for (let i = 0; i < 8; i++) box.expandByPoint(p.set(i & 1 ? bb.max.x : bb.min.x, i & 2 ? bb.max.y : bb.min.y, i & 4 ? bb.max.z : bb.min.z).applyMatrix4(this.matrix));
+                        Number.isFinite(box.min.x) && Number.isFinite(box.max.x) && (box.expandByScalar(1), this.__mpWorldSphere = box.getBoundingSphere(new THREE.Sphere), this.frustumCulled = !0);
+                    }
                 }
             }
         },
@@ -22634,6 +22987,24 @@ window.polytrackModConfiguration = {
                     return o;
                 }
                 deleteSpecificPart(e, t, n, r, a, s) {
+                    // MisoTweaks Performance: a matching block has the same tiles, so it is listed
+                    // on its type's first tile. The earliest in track order wins, as in the scan.
+                    const __tl = m.get(this, h, "f").get(e);
+                    if (null != __tl && __tl.length > 0) {
+                        let __first = null;
+                        __tl[0].type.configuration.tiles.rotated(a, s).some((x, y, z) => (__first = (t + x).toString() + "|" + (n + y).toString() + "|" + (r + z).toString(), !0));
+                        if (null != __first) {
+                            const __all = m.get(this, l, "f");
+                            let __best = -1;
+                            for (const q of m.get(this, c, "f").get(__first) || []) if (q.type.configuration.id == e && q.x == t && q.y == n && q.z == r && q.rotation == a && q.rotationAxis == s) {
+                                const k = __all.indexOf(q);
+                                k >= 0 && (__best < 0 || k < __best) && (__best = k);
+                            }
+                            if (__best < 0) return null;
+                            const q = __all[__best];
+                            return m.get(this, i, "m", f).call(this, __best), { id: q.type.configuration.id, x: q.x, y: q.y, z: q.z, rotation: q.rotation, rotationAxis: q.rotationAxis, color: q.color, checkpointOrder: q.checkpointOrder, startOrder: q.startOrder };
+                        }
+                    }
                     for (let o = 0; o < m.get(this, l, "f").length; ++o) {
                         const c = m.get(this, l, "f")[o];
                         if (c.type.configuration.id == e && c.x == t && c.y == n && c.z == r && c.rotation == a && c.rotationAxis == s) return m.get(this, i, "m", f).call(this, o), 
@@ -22651,11 +23022,13 @@ window.polytrackModConfiguration = {
                     }
                     return null;
                 }
+                get __mpPartCount() {
+                    return m.get(this, l, "f").length;
+                }
                 getBounds() {
                     return m.get(this, d, "f");
                 }
                 generateMeshes() {
-                    m.get(this, i, "m", p).call(this);
                     const e = m.get(this, o, "f").getSunPosition(), t = new THREE.Vector4(e.x, e.y, e.z, 0);
                     let n, c = null;
                     if (2 == m.get(this, a, "f").getSettingInteger(k.A.ShadowQuality)) switch (this.environment) {
@@ -22683,36 +23056,63 @@ window.polytrackModConfiguration = {
                         n = TrackPartColorId.Desert;
                     }
                     const h = m.get(this, r, "f").isTrackShadowsEnabled();
-                    for (const e of m.get(this, s, "f").getAllParts()) for (const [i, a] of e.colors) {
-                        const s = [];
-                        for (const t of m.get(this, l, "f")) {
-                            let r = t.color;
-                            r == TrackPartColorId.Default && (r = n), t.type == e && r == i && s.push(t);
-                        }
-                        if (s.length > 0) {
+                    // MisoTweaks Performance: rebuild only the chunk meshes whose blocks changed.
+                    const renderChunkSize = window.__misoPerf.chunk;
+                    const __sig = h + "|" + (null != c ? c.getHex() : "-") + "|" + t.x + "," + t.y + "," + t.z + "," + t.w + "|" + renderChunkSize;
+                    let __old = this.__mpMeshes;
+                    if (null == __old || this.__mpSig !== __sig || window.__misoPerf.fullRebuild) m.get(this, i, "m", p).call(this), __old = new Map;
+                    this.__mpSig = __sig;
+                    const __byType = new Map;
+                    for (const __pt of m.get(this, l, "f")) {
+                        let __col = __pt.color;
+                        __col == TrackPartColorId.Default && (__col = n);
+                        if (!__pt.type.colors.has(__col)) continue;
+                        let __bc = __byType.get(__pt.type);
+                        null == __bc && __byType.set(__pt.type, __bc = new Map);
+                        let __bk = __bc.get(__col);
+                        null == __bk && __bc.set(__col, __bk = new Map);
+                        const __ck = Math.floor(__pt.x / renderChunkSize) + "|" + Math.floor(__pt.z / renderChunkSize);
+                        let __li = __bk.get(__ck);
+                        null == __li && __bk.set(__ck, __li = []);
+                        __li.push(__pt);
+                    }
+                    const __next = new Map, __meshes = [], __scene = m.get(this, r, "f").scene;
+                    let __built = 0, __kept = 0;
+                    for (const __type of m.get(this, s, "f").getAllParts()) {
+                        const __bc = __byType.get(__type);
+                        if (null == __bc) continue;
+                        for (const [__col, a] of __type.colors) {
+                            const __bk = __bc.get(__col);
+                            if (null == __bk) continue;
                             if (null == a) throw new Error("Mesh is not loaded");
-                            const renderChunkSize = 32; 
-                            const renderChunkGroups = new Map;
-                            for (const chunkPart of s) {
-                                const chunkKey = Math.floor(chunkPart.x / renderChunkSize) + "|" + Math.floor(chunkPart.z / renderChunkSize);
-                                let chunkList = renderChunkGroups.get(chunkKey);
-                                null == chunkList && (chunkList = [], renderChunkGroups.set(chunkKey, chunkList)),
-                                chunkList.push(chunkPart);
-                            }
-                            for (const chunkParts of renderChunkGroups.values()) {
-                                const e = new THREE.InstancedMesh(a.geometry, a.material, chunkParts.length);
-                                e.matrixAutoUpdate = !1, e.matrixWorldAutoUpdate = !1, e.frustumCulled = !0, e.castShadow = h, 
-                                e.receiveShadow = !0;
-                                for (let t = 0; t < chunkParts.length; ++t) e.setMatrixAt(t, chunkParts[t].matrix); e.userData.ptOptParts = chunkParts, e.layers.enable(31);
-                                e.instanceMatrix.needsUpdate = !0; e.computeBoundingSphere();
-                                if (m.get(this, r, "f").scene.add(e), m.get(this, u, "f").push(e), null != c) {
-                                    const n = new E.t(e, c);
-                                    n.update(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), t), m.get(this, r, "f").scene.add(n), 
-                                    m.get(this, u, "f").push(n);
+                            for (const [__ck, chunkParts] of __bk) {
+                                const __key = __type.configuration.id + "|" + __col + "|" + __ck, __prev = __old.get(__key);
+                                if (null != __prev && __prev.src === a && __prev.parts.length === chunkParts.length && __prev.parts.every((q, k) => q === chunkParts[k])) {
+                                    __old.delete(__key), __next.set(__key, __prev), __meshes.push(__prev.mesh), null != __prev.shadow && __meshes.push(__prev.shadow), __kept++;
+                                    continue;
                                 }
+                                const e = new THREE.InstancedMesh(window.__misoPerf.geoView(a.geometry, THREE), a.material, chunkParts.length);
+                                e.dispose = function() {
+                                    return window.__misoPerf.freeView(this.geometry), THREE.InstancedMesh.prototype.dispose.call(this);
+                                };
+                                e.matrixAutoUpdate = !1, e.matrixWorldAutoUpdate = !1, e.frustumCulled = !0, e.castShadow = h,
+                                e.receiveShadow = !0;
+                                for (let t = 0; t < chunkParts.length; ++t) e.setMatrixAt(t, chunkParts[t].matrix);
+                                window.__ptOpt && (e.userData.ptOptParts = chunkParts, e.layers.enable(31), window.__ptOpt.three(THREE));
+                                e.instanceMatrix.needsUpdate = !0; e.computeBoundingSphere();
+                                __scene.add(e), __meshes.push(e), __built++;
+                                let __sh = null;
+                                null != c && (__sh = new E.t(e, c), __sh.update(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), t), __scene.add(__sh), __meshes.push(__sh));
+                                __next.set(__key, { src: a, parts: chunkParts, mesh: e, shadow: __sh });
                             }
                         }
                     }
+                    for (const __o of __old.values()) __scene.remove(__o.mesh), __o.mesh.dispose(), null != __o.shadow && (__scene.remove(__o.shadow), __o.shadow.dispose());
+                    const __u = m.get(this, u, "f");
+                    __u.length = 0;
+                    for (const __x of __meshes) __u.push(__x);
+                    this.__mpMeshes = __next;
+                    this.__mpMeshStats = { built: __built, kept: __kept, removed: __old.size };
                     m.get(this, i, "m", g).call(this);
                 }
                 getCheckpoints() {
@@ -22833,8 +23233,9 @@ window.polytrackModConfiguration = {
             r = new WeakMap, a = new WeakMap, s = new WeakMap, o = new WeakMap, l = new WeakMap, 
             c = new WeakMap, h = new WeakMap, d = new WeakMap, u = new WeakMap, i = new WeakSet, 
             p = function() {
-                for (const e of m.get(this, u, "f")) m.get(this, r, "f").scene.remove(e);
+                for (const e of m.get(this, u, "f")) m.get(this, r, "f").scene.remove(e), e.dispose && e.dispose();
                 m.get(this, u, "f").length = 0;
+                this.__mpMeshes = null;
             }, f = function(e) {
                 if (e < 0 || e >= m.get(this, l, "f").length) throw new Error("Track part index out of bounds");
                 const t = m.get(this, l, "f")[e];
@@ -29104,7 +29505,7 @@ window.polytrackModConfiguration = {
         t()(hintUIStyles, fe);
         hintUIStyles && hintUIStyles.locals && hintUIStyles.locals;
         var KeyBind = i(5818).A;
-        const KEY_DISPLAY_NAMES = new Map([ [ "ArrowUp", "Arrow Up" ], [ "ArrowDown", "Arrow Down" ], [ "ArrowLeft", "Arrow Left" ], [ "ArrowRight", "Arrow Right" ], [ "ShiftLeft", "Shift Left" ], [ "ShiftRight", "Shift Right" ], [ "ControlLeft", "Control Left" ], [ "ControlRight", "Control Right" ], [ "AltLeft", "Alt Left" ], [ "AltRight", "Alt Right" ], [ "CapsLock", "Caps Lock" ], [ "ScrollLock", "Scroll Lock" ], [ "PageUp", "Page Up" ], [ "PageDown", "Page Down" ], [ "Equal", "=" ], [ "BracketLeft", "[" ], [ "BracketRight", "]" ], [ "Semicolon", ";" ], [ "Quote", "'" ], [ "Backquote", "`" ], [ "Backslash", "\\" ], [ "Comma", "," ], [ "Period", "." ], [ "Slash", "/" ], [ "KeyA", "A" ], [ "KeyB", "B" ], [ "KeyC", "C" ], [ "KeyD", "D" ], [ "KeyE", "E" ], [ "KeyF", "F" ], [ "KeyG", "G" ], [ "KeyH", "H" ], [ "KeyI", "I" ], [ "KeyJ", "J" ], [ "KeyK", "K" ], [ "KeyL", "L" ], [ "KeyM", "M" ], [ "KeyN", "N" ], [ "KeyO", "O" ], [ "KeyP", "P" ], [ "KeyQ", "Q" ], [ "KeyR", "R" ], [ "KeyS", "S" ], [ "KeyT", "T" ], [ "KeyU", "U" ], [ "KeyV", "V" ], [ "KeyW", "W" ], [ "KeyX", "X" ], [ "KeyY", "Y" ], [ "KeyZ", "Z" ], [ "Digit0", "0" ], [ "Digit1", "1" ], [ "Digit2", "2" ], [ "Digit3", "3" ], [ "Digit4", "4" ], [ "Digit5", "5" ], [ "Digit6", "6" ], [ "Digit7", "7" ], [ "Digit8", "8" ], [ "Digit9", "9" ], [ "NumpadMultiply", "Numpad *" ], [ "NumpadAdd", "Numpad +" ], [ "NumpadSubtract", "Numpad -" ], [ "NumpadDivide", "Numpad /" ], [ "NumpadDecimal", "Numpad ." ], [ "NumpadEqual", "Numpad =" ], [ "Numpad0", "Numpad 0" ], [ "Numpad1", "Numpad 1" ], [ "Numpad2", "Numpad 2" ], [ "Numpad3", "Numpad 3" ], [ "Numpad4", "Numpad 4" ], [ "Numpad5", "Numpad 5" ], [ "Numpad6", "Numpad 6" ], [ "Numpad7", "Numpad 7" ], [ "Numpad8", "Numpad 8" ], [ "Numpad9", "Numpad 9" ] ]);
+        const KEY_DISPLAY_NAMES = new Map([ [ "ArrowUp", "↑" ], [ "ArrowDown", "↓" ], [ "ArrowLeft", "←" ], [ "ArrowRight", "→" ], [ "ShiftLeft", "Shift Left" ], [ "ShiftRight", "Shift Right" ], [ "ControlLeft", "Control Left" ], [ "ControlRight", "Control Right" ], [ "AltLeft", "Alt Left" ], [ "AltRight", "Alt Right" ], [ "CapsLock", "Caps Lock" ], [ "ScrollLock", "Scroll Lock" ], [ "PageUp", "Page Up" ], [ "PageDown", "Page Down" ], [ "Equal", "=" ], [ "BracketLeft", "[" ], [ "BracketRight", "]" ], [ "Semicolon", ";" ], [ "Quote", "'" ], [ "Backquote", "`" ], [ "Backslash", "\\" ], [ "Comma", "," ], [ "Period", "." ], [ "Slash", "/" ], [ "KeyA", "A" ], [ "KeyB", "B" ], [ "KeyC", "C" ], [ "KeyD", "D" ], [ "KeyE", "E" ], [ "KeyF", "F" ], [ "KeyG", "G" ], [ "KeyH", "H" ], [ "KeyI", "I" ], [ "KeyJ", "J" ], [ "KeyK", "K" ], [ "KeyL", "L" ], [ "KeyM", "M" ], [ "KeyN", "N" ], [ "KeyO", "O" ], [ "KeyP", "P" ], [ "KeyQ", "Q" ], [ "KeyR", "R" ], [ "KeyS", "S" ], [ "KeyT", "T" ], [ "KeyU", "U" ], [ "KeyV", "V" ], [ "KeyW", "W" ], [ "KeyX", "X" ], [ "KeyY", "Y" ], [ "KeyZ", "Z" ], [ "Digit0", "0" ], [ "Digit1", "1" ], [ "Digit2", "2" ], [ "Digit3", "3" ], [ "Digit4", "4" ], [ "Digit5", "5" ], [ "Digit6", "6" ], [ "Digit7", "7" ], [ "Digit8", "8" ], [ "Digit9", "9" ], [ "NumpadMultiply", "Numpad *" ], [ "NumpadAdd", "Numpad +" ], [ "NumpadSubtract", "Numpad -" ], [ "NumpadDivide", "Numpad /" ], [ "NumpadDecimal", "Numpad ." ], [ "NumpadEqual", "Numpad =" ], [ "Numpad0", "Numpad 0" ], [ "Numpad1", "Numpad 1" ], [ "Numpad2", "Numpad 2" ], [ "Numpad3", "Numpad 3" ], [ "Numpad4", "Numpad 4" ], [ "Numpad5", "Numpad 5" ], [ "Numpad6", "Numpad 6" ], [ "Numpad7", "Numpad 7" ], [ "Numpad8", "Numpad 8" ], [ "Numpad9", "Numpad 9" ] ]);
         function getKeyDisplayName(e) {
             const t = KEY_DISPLAY_NAMES.get(e);
             return null != t ? t : e;
@@ -29143,38 +29544,26 @@ window.polytrackModConfiguration = {
                 if (e.hasStarted() && !e.getControls().reset && n && C.get(this, hint_settings, "f").getSettingBoolean(R.A.ResetHintEnabled)) if (e.getSpeedKmh() < 50 || e.hasFinished()) {
                     if (0 != C.get(this, hint_delayTimer, "f") && (C.set(this, hint_delayTimer, C.get(this, hint_delayTimer, "f") - t, "f"), 
                     C.get(this, hint_delayTimer, "f") <= 0)) {
-                        if (C.get(this, hint_inputManager, "f").touchEnabled) C.get(this, hint_titleElement, "f").textContent = C.get(this, hint_localization, "f").get("Reset once to return to the last checkpoint"), 
-                        C.get(this, hint_subtitleElement, "f").textContent = C.get(this, hint_localization, "f").get("Reset again to start over"), 
-                        C.get(this, hint_element, "f").className = "hint-ui show"; else {
-                            const e = C.get(this, hint_settings, "f").getKeyBindings(KeyBind.VehicleCheckpointReset).filter(e => null != e), t = C.get(this, hint_settings, "f").getKeyBindings(KeyBind.VehicleStartReset).filter(e => null != e);
-                            let n = null, i = null;
-                            if (e.length > 0 ? (n = C.get(this, hint_titleElement, "f"), i = C.get(this, hint_subtitleElement, "f")) : (n = C.get(this, hint_subtitleElement, "f"), 
-                            i = C.get(this, hint_titleElement, "f")), e.length > 0) {
-                                const t = C.get(this, hint_localization, "f").get("Press {0} to return to the last checkpoint").split("{0}");
-                                if (2 == t.length) {
-                                    n.textContent = t[0];
-                                    for (const t of e) {
-                                        const i = document.createElement("div");
-                                        i.className = "key-binding", i.textContent = getKeyDisplayName(t), n.appendChild(i), 
-                                        t != e[e.length - 1] && n.appendChild(document.createTextNode(" / "));
-                                    }
-                                    n.appendChild(document.createTextNode(t[1]));
-                                }
+                        const _loc = C.get(this, hint_localization, "f"), _touch = C.get(this, hint_inputManager, "f").touchEnabled, _title = C.get(this, hint_titleElement, "f"), _sub = C.get(this, hint_subtitleElement, "f"), _keys = b => C.get(this, hint_settings, "f").getKeyBindings(b).filter(e => null != e), _fill = (el, text, keys) => {
+                            el.textContent = "";
+                            const p = text.split("{0}");
+                            if (2 != p.length || 0 == keys.length) return void (el.textContent = text.replace("{0}", ""));
+                            el.appendChild(document.createTextNode(p[0]));
+                            for (const k of keys) {
+                                const d = document.createElement("div");
+                                d.className = "key-binding", d.textContent = getKeyDisplayName(k), el.appendChild(d), k != keys[keys.length - 1] && el.appendChild(document.createTextNode("/"));
                             }
-                            if (t.length > 0) {
-                                const e = C.get(this, hint_localization, "f").get("Press {0} to start over").split("{0}");
-                                if (2 == e.length) {
-                                    i.textContent = e[0];
-                                    for (const e of t) {
-                                        const n = document.createElement("div");
-                                        n.className = "key-binding", n.textContent = getKeyDisplayName(e), i.appendChild(n), 
-                                        e != t[t.length - 1] && i.appendChild(document.createTextNode(" / "));
-                                    }
-                                    i.appendChild(document.createTextNode(e[1]));
-                                }
-                            }
-                            C.get(this, hint_element, "f").className = "hint-ui show";
+                            el.appendChild(document.createTextNode(p[1]));
+                        };
+                        if (e.hasFinished()) {
+                            // 0.6.3: after finishing, a hint to try again
+                            const k = _keys(KeyBind.VehicleStartReset);
+                            _touch ? (_title.textContent = _loc.get("Tap the reset button to try again and improve your time."), _sub.textContent = "") : k.length > 0 ? (_fill(_title, _loc.get("Press {0} to try again and improve your time."), k), _sub.textContent = "") : (_title.textContent = "", _sub.textContent = "");
+                        } else if (_touch) _title.textContent = _loc.get("Reset once to return to the last checkpoint."), _sub.textContent = _loc.get("Reset again to start over."); else {
+                            const c = _keys(KeyBind.VehicleCheckpointReset), r = _keys(KeyBind.VehicleStartReset);
+                            c.length > 0 ? (_fill(_title, _loc.get("Press {0} to return to the last checkpoint."), c), r.length > 0 ? _fill(_sub, _loc.get("Press {0} to start over."), r) : _sub.textContent = "") : r.length > 0 ? (_fill(_title, _loc.get("Press {0} to start over."), r), _sub.textContent = "") : (_title.textContent = "", _sub.textContent = "");
                         }
+                        "" != _title.textContent || "" != _sub.textContent ? C.get(this, hint_element, "f").className = "hint-ui show" : C.get(this, hint_element, "f").className = "hint-ui hide";
                         C.set(this, hint_delayTimer, 0, "f");
                     }
                 } else C.get(this, ve, "m", hint_hide).call(this); else C.get(this, ve, "m", hint_resetTimer).call(this);
@@ -29253,17 +29642,17 @@ window.polytrackModConfiguration = {
                 }));
             }
             update(e) {
+                // 0.6.1: the speedometer stays on the finish speed after finishing
+                const _mtFinished = "function" == typeof e.hasFinished && e.hasFinished();
+                if (_mtFinished && this.__mtFrozen) return;
+                this.__mtFrozen = _mtFinished;
                 const t = Math.abs(e.getSpeedKmh());
                 let n;
                 n = C.get(this, Ge, "f") ? t / 1.609344 : t;
                 const _decimal = C.get(this, _decSpd, "f");
                 const i = _decimal === 3 ? (Math.trunc(n * 1e3) / 1e3).toFixed(3) : _decimal === 2 ? (Math.trunc(n * 100) / 100).toFixed(2) : _decimal === 1 ? (Math.trunc(n * 10) / 10).toFixed(1) : Math.trunc(n).toString();
                 if (i != C.get(this, Be, "f")) {
-                    C.get(this, Ne, "f").innerHTML = "";
-                    for (const e of i) {
-                        const t = document.createElement("span");
-                        t.textContent = e, C.get(this, Ne, "f").appendChild(t);
-                    }
+                    window.__misoPerf.setChars(C.get(this, Ne, "f"), i);
                     C.set(this, Be, i, "f");
                 }
             }
@@ -29427,9 +29816,10 @@ window.polytrackModConfiguration = {
                     e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveRight) ? (C.set(this, _moveRight, !0, "f"), 
                     e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveBackwards) ? (C.set(this, _moveBackward, !0, "f"), 
                     e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveLeft) ? (C.set(this, _moveLeft, !0, "f"), 
-                    e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorSpeedModifier) && (C.set(this, _speedModifier, !0, "f"), 
+                    e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveUp) ? (this.__mtMoveUp = !0, C.get(this, _isEnabled, "f") && e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveDown) ? (this.__mtMoveDown = !0, C.get(this, _isEnabled, "f") && e.preventDefault()) : inputManager.checkKeyBinding(e, KeyBind.SpectatorSpeedModifier) && (C.set(this, _speedModifier, !0, "f"), 
                     e.preventDefault());
                 }, "f")), window.addEventListener("keyup", C.set(this, _onKeyUp, e => {
+                    inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveUp) && (this.__mtMoveUp = !1), inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveDown) && (this.__mtMoveDown = !1);
                     inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveForwards) ? C.set(this, _moveForward, !1, "f") : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveRight) ? C.set(this, _moveRight, !1, "f") : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveBackwards) ? C.set(this, _moveBackward, !1, "f") : inputManager.checkKeyBinding(e, KeyBind.SpectatorMoveLeft) ? C.set(this, _moveLeft, !1, "f") : inputManager.checkKeyBinding(e, KeyBind.SpectatorSpeedModifier) && C.set(this, _speedModifier, !1, "f");
                 }, "f"));
                 let n = !1, i = {
@@ -29502,6 +29892,7 @@ window.polytrackModConfiguration = {
                         const e = new THREE.Vector3(-1, 0, 0).applyQuaternion(C.get(this, _camera, "f").quaternion);
                         C.get(this, _camera, "f").position.add(e.multiplyScalar(t));
                     }
+                    this.__mtMoveUp && (C.get(this, _camera, "f").position.y += t), this.__mtMoveDown && (C.get(this, _camera, "f").position.y -= t);
                 }
             }
             get camera() {
@@ -29704,6 +30095,9 @@ window.polytrackModConfiguration = {
             }
             getFrame(e) {
                 return e >= 0 && e < C.get(this, Gt, "f").length ? C.get(this, Gt, "f")[e] : null;
+            }
+            getFrames() {
+                return C.get(this, Gt, "f");
             }
             getLastFrame() {
                 return 0 == C.get(this, Gt, "f").length ? new yt.A(0) : new yt.A(C.get(this, Gt, "f")[C.get(this, Gt, "f").length - 1].frames);
@@ -30792,7 +31186,7 @@ window.polytrackModConfiguration = {
                     e.title = u.name, h.appendChild(e);
                 }
                 const p = document.createElement("span");
-                if (p.textContent = i.nickname, h.appendChild(p), i.isSelf) {
+                if (p.textContent = i.nickname, window.__misoLooks && window.__misoLooks.paint(p, { nickname: i.nickname, isSelf: i.isSelf, multiplayer: !0 }), h.appendChild(p), i.isSelf) {
                     const e = document.createElement("span");
                     e.className = "self", e.textContent = "(" + C.get(this, Wi, "f").get("You") + ")", 
                     h.appendChild(e);
@@ -31104,6 +31498,7 @@ window.polytrackModConfiguration = {
                 C.get(this, va, "f") && C.set(this, ba, new Date, "f");
             }), s.addCheckpointCallback(e => {
                 const t = C.get(this, _r, "m", Za).call(this), n = s.getTime();
+                window.GhostDelta && window.GhostDelta.onCheckpoint(e, s.getSpeedKmh(), t);
                 let i = null;
                 if (null != t && t.checkpoints.length > e && (i = t.checkpoints[e].time), C.get(this, sa, "f").showCheckpointTime(n, i), 
                 null != t && t.checkpoints.length > e) {
@@ -31112,6 +31507,7 @@ window.polytrackModConfiguration = {
                 }
             }), s.addFinishCallback(e => {
                 const t = e.getTime();
+                window.GhostDelta && window.GhostDelta.onFinish(e.getSpeedKmh(), C.get(this, _r, "m", Za).call(this));
                 window.__misoOnFinish && window.__misoOnFinish(t.numberOfFrames), window.__misoOptimizer && window.__misoOptimizer.finished(t.numberOfFrames);
                 const i = e.getRecording(), r = e.getCarStyle();
                 let a;
@@ -31227,7 +31623,7 @@ window.polytrackModConfiguration = {
                     C.get(this, Sa, "f").gameMode;
                 }
                 null != c?.finishSpeedKmh && C.get(this, aa, "f").showCheckpointSpeed(e.getSpeedKmh(), c.finishSpeedKmh);
-            }), s.setCarStyle(n.carStyle), e ? C.get(this, zr, "f").setCamera(s.cameraCockpit) : C.get(this, zr, "f").setCamera(s.cameraOrbit), 
+            }), s.setCarStyle(n.carStyle), window.__misoLooks && window.__misoLooks.tagCar(s, { isSelf: !0 }), e ? C.get(this, zr, "f").setCamera(s.cameraCockpit) : C.get(this, zr, "f").setCamera(s.cameraOrbit), 
             C.get(this, Ba, "f").isEnabled = !1, C.get(this, oa, "f")?.dispose(), C.set(this, oa, null, "f"), 
             C.get(this, sa, "f").hideCheckpointTime(), C.get(this, aa, "f").hideCheckpointSpeed(), 
             C.get(this, ya, "f").reset = !1, C.set(this, va, !1, "f"), C.set(this, ba, null, "f"), 
@@ -31259,7 +31655,7 @@ window.polytrackModConfiguration = {
                 {
                     // Also in multiplayer, where the ghost is your personal best.
                     const n = new VisualCar(null, t, e.settings.recording, null, C.get(this, zr, "f"), C.get(this, Nr, "f"), C.get(this, Ir, "f"), C.get(this, Pr, "f"), C.get(this, Yr, "f"), C.get(this, Gr, "f"), null);
-                    n.setCarStyle(e.settings.carStyle), n.audioVolume = C.get(this, Oa, "f"), C.get(this, _r, "m", $a).call(this), 
+                    n.setCarStyle(e.settings.carStyle), window.__misoLooks && window.__misoLooks.tagCar(n, e.settings), n.audioVolume = C.get(this, Oa, "f"), C.get(this, _r, "m", $a).call(this), 
                     e.car = n, e.hasEnded = !1;
                 }
             }
@@ -31443,7 +31839,7 @@ window.polytrackModConfiguration = {
                                 resetCounter: 0,
                                 bufferedCarStates: []
                             }, n.car.audioVolume = C.get(this, Oa, "f"), C.get(this, Ra, "f").set(e.id, n)), 
-                            n.car.setNameTag(e.countryCode, e.nickname), n.car.setCarStyle(e.carStyle);
+                            window.__misoLooks && window.__misoLooks.tagCar(n.car, { nickname: e.nickname, multiplayer: !0 }), n.car.setNameTag(e.countryCode, e.nickname), n.car.setCarStyle(e.carStyle);
                         }
                         for (const [e, t] of C.get(this, Ra, "f")) n.some(t => t.id == e) || (t.car.dispose(), 
                         C.get(this, Ra, "f").delete(e));
@@ -31642,6 +32038,7 @@ window.polytrackModConfiguration = {
                 return C.get(this, Sa, "f")?.multiplayerConnection ?? null;
             }
             dispose(e = !0, t = !0) {
+                window.GhostDelta && window.GhostDelta.detach(), window.__misoGhostOffset && window.__misoGhostOffset.pauseMenu(!1), window.__misoRaceEpoch = (window.__misoRaceEpoch || 0) + 1;
                 null != C.get(this, Sa, "f") && (t ? C.get(this, Sa, "f").multiplayerConnection.dispose() : (null != C.get(this, ka, "f") && C.get(this, Sa, "f").multiplayerConnection.removeConnectionLostCallback(C.get(this, ka, "f")), 
                 null != C.get(this, Ea, "f") && C.get(this, Sa, "f").multiplayerConnection.removePlayersChangedCallback(C.get(this, Ea, "f")), 
                 null != C.get(this, Ta, "f") && C.get(this, Sa, "f").multiplayerConnection.removeCarResetCallback(C.get(this, Ta, "f")), 
@@ -31695,6 +32092,7 @@ window.polytrackModConfiguration = {
             }
             update(e) {
                 window.__misoOnPauseMenu && window.__misoOnPauseMenu(null != C.get(this, ca, "f"));
+                window.__misoGhostOffset && window.__misoGhostOffset.pauseMenu(null != C.get(this, ca, "f"), C.get(this, xa, "f"));
                 const t = !P.ip() && null == C.get(this, ca, "f") && !C.get(this, Pa, "f");
                 let n;
                 if (n = C.get(this, Ba, "f").isEnabled && null == C.get(this, Sa, "f") || !t ? 0 : e, 
@@ -31730,7 +32128,7 @@ window.polytrackModConfiguration = {
                     C.get(this, wa, "f").audioVolume = 0) : (C.get(this, wa, "f").isPaused = !1, C.get(this, wa, "f").audioVolume = 1), 
                     C.get(this, wa, "f").isControlsDisabled = C.get(this, Ba, "f").isEnabled || C.get(this, _r, "m", Ha).call(this), 
                     window.__getPlayerControls = () => C.get(this, ya, "f")?.getControls?.() ?? null, 
-                    window.__getPlayerState = () => C.get(this, wa, "f") ?? null, window.__getPlayerPosition = () => C.get(this, wa, "f")?.getPosition?.() ?? null, 
+                    window.__getPlayerState = () => C.get(this, wa, "f") ?? null, window.__misoSpectatorOn = () => !!C.get(this, Ba, "f")?.isEnabled, window.__getPlayerPosition = () => C.get(this, wa, "f")?.getPosition?.() ?? null, 
                     window.__getCurrentTrack = () => C.get(this, Yr, "f") ?? null, window.__getRaceCategory = () => C.get(this, Zr, "f") ?? null, 
                     window.__getPlayerNickname = () => C.get(this, Dr, "f")?.getCurrentUserProfile?.()?.nickname ?? null, 
                     !C.get(this, Ba, "f").isEnabled && !C.get(this, _r, "m", Ha).call(this)) {
@@ -31745,7 +32143,11 @@ window.polytrackModConfiguration = {
                     C.get(this, Fa, "f")?.updateCar(C.get(this, wa, "f"));
                     for (const e of C.get(this, xa, "f")) if (null != e.car) {
                         if (!e.hasEnded) {
-                            const t = C.get(this, wa, "f").getTime().numberOfFrames;
+                            const t = window.__misoGhostOffset ? window.__misoGhostOffset.target(C.get(this, wa, "f"), e.settings, e) : C.get(this, wa, "f").getTime().numberOfFrames;
+                            if (window.__misoGhostOffset && t < e.car.getTime().numberOfFrames) {
+                                const b = e.replay?.replay.getFrame(Math.max(0, t));
+                                null != b && e.car.setCarState(b, !1);
+                            }
                             for (let n = e.car.getTime().numberOfFrames + 1; n <= t; n++) {
                                 const t = e.replay?.replay.getFrame(n);
                                 if (null == t) {
@@ -31786,7 +32188,7 @@ window.polytrackModConfiguration = {
                         }
                         e.car.update(n);
                     }
-                    C.get(this, _r, "m", $a).call(this), C.get(this, wa, "f").hasFinished() || C.get(this, Ba, "f").update(e), 
+                    C.get(this, _r, "m", $a).call(this), C.get(this, Ba, "f").update(e), 
                     C.get(this, la, "f").setVisible(!C.get(this, wa, "f").hasStarted() || C.get(this, wa, "f").hasFinished() || !C.get(this, va, "f") || C.get(this, Wr, "f").touchEnabled || !C.get(this, Fr, "f").isCursorHidden || C.get(this, la, "f").hasFocus());
                 } else {
                     C.get(this, wa, "f").isPaused = !0, C.get(this, wa, "f").audioVolume = 0, C.get(this, wa, "f").update(n), 
@@ -31801,7 +32203,7 @@ window.polytrackModConfiguration = {
                 let a;
                 a = r > 0 ? i / r : 1, C.get(this, ma, "f").isEnabled = C.get(this, Wr, "f").touchEnabled && !C.get(this, _r, "m", Ha).call(this), 
                 C.get(this, ta, "f").update(C.get(this, wa, "f"), e, t && null == C.get(this, ha, "f") && null == C.get(this, da, "f")), 
-                C.get(this, na, "f")?.update(a), C.get(this, aa, "f").update(C.get(this, wa, "f")), 
+                C.get(this, na, "f")?.update(a), window.GhostDelta && window.GhostDelta.tick(C.get(this, wa, "f"), C.get(this, _r, "m", Za).call(this)), C.get(this, aa, "f").update(C.get(this, wa, "f")), 
                 C.get(this, sa, "f").update(C.get(this, wa, "f")), C.get(this, ra, "f").update(C.get(this, wa, "f")), 
                 C.get(this, ma, "f").setResetCheckpointAvailable(C.get(this, _r, "m", ja).call(this)), 
                 C.get(this, Ga, "f")?.update(), C.get(this, Ir, "f").update(C.get(this, Pr, "f")), 
@@ -33973,6 +34375,720 @@ window.polytrackModConfiguration = {
                 "uk-UA": "Будь ласка, переконайтеся, що апаратне прискорення увімкнено в налаштуваннях вашого браузера.",
                 "zh-CN": "请确保在浏览器设置中启用硬件加速。",
                 "zh-TW": "請確保在瀏覽器設定中啟用硬體加速。"
+            },
+            "Tap the reset button to try again and improve your time.": {
+              ar: "اضغط على زر إعادة الضبط للمحاولة مرة أخرى وتحسين وقتك.",
+              "de-DE": "Tippen Sie auf die Reset-Taste, um es erneut zu versuchen und Ihre Zeit zu verbessern.",
+              "es-ES": "Pulsa el botón de reinicio para intentarlo de nuevo y mejorar tu tiempo.",
+              "fr-FR": "Appuyez sur le bouton de réinitialisation pour réessayer et améliorer votre temps.",
+              "it-IT": "Tocca il pulsante di ripristino per riprovare e migliorare il tuo tempo.",
+              "ja-JP": "リセットボタンをタップして再挑戦し、タイムを更新しましょう。",
+              "ko-KR": "리셋 버튼을 탭해 다시 시도하고 기록을 향상시키세요.",
+              "pl-PL": "Stuknij przycisk resetowania, aby spróbować ponownie i poprawić swój czas.",
+              "pt-BR": "Toque no botão de redefinir para tentar novamente e melhorar seu tempo.",
+              "pt-PT": "Toque no botão de redefinição para tentar novamente e melhorar o seu tempo.",
+              "ru-RU": "Нажмите кнопку сброса, чтобы попробовать снова и улучшить свое время.",
+              "tr-TR": "Tekrar denemek ve süreni geliştirmek için sıfırlama düğmesine dokun.",
+              "uk-UA": "Натисніть кнопку скидання, щоб спробувати ще раз і покращити свій час.",
+              "zh-CN": "点击重置按钮再试一次并提升你的时间。",
+              "zh-TW": "點擊重設按鈕再試一次並提升你的時間。"
+            },
+            "Press {0} to try again and improve your time.": {
+              ar: "اضغط {0} للمحاولة مرة أخرى وتحسين وقتك.",
+              "de-DE": "Drücken Sie {0}, um es erneut zu versuchen und Ihre Zeit zu verbessern.",
+              "es-ES": "Presiona {0} para intentarlo de nuevo y mejorar tu tiempo.",
+              "fr-FR": "Appuyez sur {0} pour réessayer et améliorer votre temps.",
+              "it-IT": "Premi {0} per riprovare e migliorare il tuo tempo.",
+              "ja-JP": "{0} を押して再挑戦し、タイムを更新しましょう。",
+              "ko-KR": "{0}을(를) 눌러 다시 시도하고 기록을 향상시키세요.",
+              "pl-PL": "Naciśnij {0}, aby spróbować ponownie i poprawić swój czas.",
+              "pt-BR": "Pressione {0} para tentar novamente e melhorar seu tempo.",
+              "pt-PT": "Pressione {0} para tentar novamente e melhorar o seu tempo.",
+              "ru-RU": "Нажмите {0}, чтобы попробовать снова и улучшить свое время.",
+              "tr-TR": "{0} tuşuna basarak tekrar dene ve süreni geliştir.",
+              "uk-UA": "Натисніть {0}, щоб спробувати ще раз і покращити свій час.",
+              "zh-CN": "按 {0} 再试一次并提升你的时间。",
+              "zh-TW": "按 {0} 再試一次並提升你的時間。"
+            },
+            "Press {0} to return to the last checkpoint.": {
+              ar: "اضغط {0} للعودة إلى آخر نقطة تفتيش.",
+              "de-DE": "Drücken Sie {0}, um zum letzten Kontrollpunkt zurückzukehren.",
+              "es-ES": "Presiona {0} para volver al último punto de control.",
+              "fr-FR": "Appuyez sur {0} pour retourner au dernier point de contrôle.",
+              "it-IT": "Premi {0} per tornare all'ultimo checkpoint.",
+              "ja-JP": "最後のチェックポイントに戻るには {0} を押してください。",
+              "ko-KR": "마지막 체크포인트로 돌아가려면 {0}을(를) 누르십시오.",
+              "pl-PL": "Naciśnij {0}, aby wrócić do ostatniego punktu kontrolnego.",
+              "pt-BR": "Pressione {0} para retornar ao último checkpoint.",
+              "pt-PT": "Pressione {0} para voltar ao último checkpoint.",
+              "ru-RU": "Нажмите {0}, чтобы вернуться к последней контрольной точке.",
+              "tr-TR": "Son kontrol noktasına dönmek için {0} tuşuna basın.",
+              "uk-UA": "Натисніть {0}, щоб повернутися до останнього контрольного пункту.",
+              "zh-CN": "按 {0} 返回到上一个检查点。",
+              "zh-TW": "按 {0} 返回到上一個檢查點。"
+            },
+            "Press {0} to start over.": {
+              ar: "اضغط {0} للبدء من جديد.",
+              "de-DE": "Drücken Sie {0}, um von vorne zu beginnen.",
+              "es-ES": "Presiona {0} para empezar de nuevo.",
+              "fr-FR": "Appuyez sur {0} pour recommencer.",
+              "it-IT": "Premi {0} per ricominciare.",
+              "ja-JP": "最初からやり直すには {0} を押してください。",
+              "ko-KR": "처음부터 시작하려면 {0}을(를) 누르십시오.",
+              "pl-PL": "Naciśnij {0}, aby zacząć od nowa.",
+              "pt-BR": "Pressione {0} para começar de novo.",
+              "pt-PT": "Pressione {0} para começar de novo.",
+              "ru-RU": "Нажмите {0}, чтобы начать заново.",
+              "tr-TR": "Baştan başlamak için {0} tuşuna basın.",
+              "uk-UA": "Натисніть {0}, щоб почати спочатку.",
+              "zh-CN": "按 {0} 重新开始。",
+              "zh-TW": "按 {0} 重新開始。"
+            },
+            "Reset once to return to the last checkpoint.": {
+              ar: "إعادة تعيين مرة واحدة للعودة إلى آخر نقطة تفتيش.",
+              "de-DE": "Einmal zurücksetzen, um zum letzten Kontrollpunkt zurückzukehren.",
+              "es-ES": "Restablecer una vez para volver al último punto de control.",
+              "fr-FR": "Réinitialisez une fois pour retourner au dernier point de contrôle.",
+              "it-IT": "Resetta una volta per tornare all'ultimo checkpoint.",
+              "ja-JP": "最後のチェックポイントに戻るには1回リセットしてください。",
+              "ko-KR": "한 번 리셋하여 마지막 체크포인트로 돌아가세요.",
+              "pl-PL": "Resetuj raz, aby wrócić do ostatniego punktu kontrolnego.",
+              "pt-BR": "Redefinir uma vez para retornar ao último checkpoint.",
+              "pt-PT": "Repor uma vez para voltar ao último checkpoint.",
+              "ru-RU": "Сбросьте один раз, чтобы вернуться к последней контрольной точке.",
+              "tr-TR": "Son kontrol noktasına dönmek için bir kez sıfırlayın.",
+              "uk-UA": "Скинути один раз, щоб повернутися до останнього контрольного пункту.",
+              "zh-CN": "重置一次返回到上一个检查点。",
+              "zh-TW": "重設一次返回到上一個檢查點。"
+            },
+            "Reset again to start over.": {
+              ar: "إعادة تعيين مرة أخرى للبدء من جديد.",
+              "de-DE": "Erneut zurücksetzen, um von vorne zu beginnen.",
+              "es-ES": "Restablecer de nuevo para empezar de nuevo.",
+              "fr-FR": "Réinitialisez à nouveau pour recommencer.",
+              "it-IT": "Resetta di nuovo per ricominciare.",
+              "ja-JP": "最初からやり直すにはもう一度リセットしてください。",
+              "ko-KR": "다시 리셋하여 처음부터 시작하세요.",
+              "pl-PL": "Resetuj ponownie, aby zacząć od nowa.",
+              "pt-BR": "Redefinir novamente para começar de novo.",
+              "pt-PT": "Repor novamente para começar de novo.",
+              "ru-RU": "Сбросьте еще раз, чтобы начать заново.",
+              "tr-TR": "Baştan başlamak için tekrar sıfırlayın.",
+              "uk-UA": "Скинути ще раз, щоб почати спочатку.",
+              "zh-CN": "再次重置重新开始。",
+              "zh-TW": "再次重設重新開始。"
+            },
+            "Welcome to PolyTrack!": {
+              ar: "مرحبًا بك في PolyTrack!",
+              "de-DE": "Willkommen bei PolyTrack!",
+              "es-ES": "¡Bienvenido a PolyTrack!",
+              "fr-FR": "Bienvenue dans PolyTrack !",
+              "it-IT": "Benvenuto in PolyTrack!",
+              "ja-JP": "PolyTrackへようこそ！",
+              "ko-KR": "PolyTrack에 오신 것을 환영합니다!",
+              "pl-PL": "Witamy w PolyTrack!",
+              "pt-BR": "Bem-vindo ao PolyTrack!",
+              "pt-PT": "Bem-vindo ao PolyTrack!",
+              "ru-RU": "Добро пожаловать в PolyTrack!",
+              "tr-TR": "PolyTrack'e hoş geldiniz!",
+              "uk-UA": "Ласкаво просимо до PolyTrack!",
+              "zh-CN": "欢迎来到 PolyTrack！",
+              "zh-TW": "歡迎來到 PolyTrack！"
+            },
+            "Use {0} or {1} to start driving.": {
+              ar: "استخدم {0} أو {1} لبدء القيادة.",
+              "de-DE": "Verwende {0} oder {1}, um zu fahren.",
+              "es-ES": "Usa {0} o {1} para empezar a conducir.",
+              "fr-FR": "Utilisez {0} ou {1} pour commencer à conduire.",
+              "it-IT": "Usa {0} o {1} per iniziare a guidare.",
+              "ja-JP": "{0} または {1} を使って運転を始めてください。",
+              "ko-KR": "{0} 또는 {1}을 사용해 운전을 시작하세요.",
+              "pl-PL": "Użyj {0} lub {1}, aby zacząć jechać.",
+              "pt-BR": "Use {0} ou {1} para começar a dirigir.",
+              "pt-PT": "Use {0} ou {1} para começar a conduzir.",
+              "ru-RU": "Используйте {0} или {1}, чтобы начать движение.",
+              "tr-TR": "Sürmeye başlamak için {0} veya {1} kullanın.",
+              "uk-UA": "Використайте {0} або {1}, щоб почати рух.",
+              "zh-CN": "使用 {0} 或 {1} 开始驾驶。",
+              "zh-TW": "使用 {0} 或 {1} 開始駕駛。"
+            },
+            "Use {0} to start driving.": {
+              ar: "استخدم {0} لبدء القيادة.",
+              "de-DE": "Verwende {0}, um zu fahren.",
+              "es-ES": "Usa {0} para empezar a conducir.",
+              "fr-FR": "Utilisez {0} pour commencer à conduire.",
+              "it-IT": "Usa {0} per iniziare a guidare.",
+              "ja-JP": "{0} を使って運転を始めてください。",
+              "ko-KR": "{0}을 사용해 운전을 시작하세요.",
+              "pl-PL": "Użyj {0}, aby zacząć jechać.",
+              "pt-BR": "Use {0} para começar a dirigir.",
+              "pt-PT": "Use {0} para começar a conduzir.",
+              "ru-RU": "Используйте {0}, чтобы начать движение.",
+              "tr-TR": "Sürmeye başlamak için {0} kullanın.",
+              "uk-UA": "Використайте {0}, щоб почати рух.",
+              "zh-CN": "使用 {0} 开始驾驶。",
+              "zh-TW": "使用 {0} 開始駕駛。"
+            },
+            "Use the on-screen controls to start driving.": {
+              ar: "استخدم عناصر التحكم على الشاشة لبدء القيادة.",
+              "de-DE": "Verwende die Bildschirmsteuerung, um zu fahren.",
+              "es-ES": "Usa los controles en pantalla para empezar a conducir.",
+              "fr-FR": "Utilisez les commandes à l'écran pour commencer à conduire.",
+              "it-IT": "Usa i controlli sullo schermo per iniziare a guidare.",
+              "ja-JP": "画面上の操作で運転を始めてください。",
+              "ko-KR": "화면상의 조작으로 운전을 시작하세요.",
+              "pl-PL": "Użyj sterowania na ekranie, aby zacząć jechać.",
+              "pt-BR": "Use os controles na tela para começar a dirigir.",
+              "pt-PT": "Use os controlos no ecrã para começar a conduzir.",
+              "ru-RU": "Используйте экранные элементы управления, чтобы начать движение.",
+              "tr-TR": "Sürmeye başlamak için ekrandaki kontrolleri kullanın.",
+              "uk-UA": "Використайте елементи керування на екрані, щоб почати рух.",
+              "zh-CN": "使用屏幕上的控制开始驾驶。",
+              "zh-TW": "使用螢幕上的控制開始駕駛。"
+            },
+            "Reach the first checkpoint!": {
+              ar: "وصل إلى نقطة التفتيش الأولى!",
+              "de-DE": "Erreiche den ersten Kontrollpunkt!",
+              "es-ES": "¡Llega al primer punto de control!",
+              "fr-FR": "Atteignez le premier point de contrôle !",
+              "it-IT": "Raggiungi il primo checkpoint!",
+              "ja-JP": "最初のチェックポイントに到達してください！",
+              "ko-KR": "첫 체크포인트에 도달하세요!",
+              "pl-PL": "Dotrzyj do pierwszego punktu kontrolnego!",
+              "pt-BR": "Alcance o primeiro checkpoint!",
+              "pt-PT": "Alcance o primeiro checkpoint!",
+              "ru-RU": "Доберитесь до первой контрольной точки!",
+              "tr-TR": "İlk kontrol noktasına ulaşın!",
+              "uk-UA": "Досягніть першої контрольної точки!",
+              "zh-CN": "到达第一个检查点！",
+              "zh-TW": "到達第一個檢查點！"
+            },
+            "Checkpoints have a yellow banner. All checkpoints must be collected before reaching the finish line.": {
+              ar: "تحتوي نقاط التفتيش على شريط أصفر. يجب جمع جميع نقاط التفتيش قبل الوصول إلى خط النهاية.",
+              "de-DE": "Kontrollpunkte haben ein gelbes Banner. Alle Kontrollpunkte müssen vor dem Erreichen der Ziellinie eingesammelt werden.",
+              "es-ES": "Los puntos de control tienen una banda amarilla. Debes recoger todos los puntos de control antes de llegar a la meta.",
+              "fr-FR": "Les points de contrôle ont une bannière jaune. Tous les points de contrôle doivent être collectés avant d'atteindre la ligne d'arrivée.",
+              "it-IT": "I checkpoint hanno un banner giallo. Tutti i checkpoint devono essere raccolti prima di raggiungere il traguardo.",
+              "ja-JP": "チェックポイントには黄色のバナーがあります。ゴールに到達する前にすべてのチェックポイントを回収する必要があります。",
+              "ko-KR": "체크포인트에는 노란 배너가 있습니다. 결승선에 도달하기 전에 모든 체크포인트를 수집해야 합니다.",
+              "pl-PL": "Punkty kontrolne mają żółty baner. Wszystkie punkty kontrolne trzeba zebrać przed dotarciem do linii mety.",
+              "pt-BR": "Os checkpoints têm uma faixa amarela. Todos os checkpoints devem ser coletados antes de chegar à linha de chegada.",
+              "pt-PT": "Os checkpoints têm uma faixa amarela. Todos os checkpoints devem ser recolhidos antes de chegar à linha de chegada.",
+              "ru-RU": "У контрольных точек есть желтый баннер. Все контрольные точки нужно собрать до пересечения финишной черты.",
+              "tr-TR": "Kontrol noktalarının sarı bir bayrağı vardır. Bitiş çizgisine ulaşmadan önce tüm kontrol noktaları toplanmalıdır.",
+              "uk-UA": "У контрольних точок є жовтий банер. Усі контрольні точки потрібно зібрати до фінішної лінії.",
+              "zh-CN": "检查点有一条黄色横幅。在到达终点线之前，必须收集所有检查点。",
+              "zh-TW": "檢查點有黃色橫幅。必須在到達終點線之前收集所有檢查點。"
+            },
+            "Collect the rest of the checkpoints!": {
+              ar: "اجمع بقية نقاط التفتيش!",
+              "de-DE": "Sammle die restlichen Kontrollpunkte ein!",
+              "es-ES": "¡Recoge el resto de los puntos de control!",
+              "fr-FR": "Collectez le reste des points de contrôle !",
+              "it-IT": "Raccogli il resto dei checkpoint!",
+              "ja-JP": "残りのチェックポイントを集めてください！",
+              "ko-KR": "나머지 체크포인트를 모두 수집하세요!",
+              "pl-PL": "Zbierz pozostałe punkty kontrolne!",
+              "pt-BR": "Colete o resto dos checkpoints!",
+              "pt-PT": "Recolha o resto dos checkpoints!",
+              "ru-RU": "Соберите остальные контрольные точки!",
+              "tr-TR": "Kalan kontrol noktalarını toplayın!",
+              "uk-UA": "Зберіть решту контрольних точок!",
+              "zh-CN": "收集剩余的检查点！",
+              "zh-TW": "收集剩餘的檢查點！"
+            },
+            "You can see how many checkpoints you have collected in the bottom left corner of the screen.": {
+              ar: "يمكنك رؤية عدد نقاط التفتيش التي جمعتها في الزاوية السفلية اليسرى من الشاشة.",
+              "de-DE": "Unten links auf dem Bildschirm kannst du sehen, wie viele Kontrollpunkte du gesammelt hast.",
+              "es-ES": "Puedes ver cuántos puntos de control has recogido en la esquina inferior izquierda de la pantalla.",
+              "fr-FR": "Vous pouvez voir combien de points de contrôle vous avez collectés dans le coin inférieur gauche de l'écran.",
+              "it-IT": "Puoi vedere quanti checkpoint hai raccolto nell'angolo in basso a sinistra dello schermo.",
+              "ja-JP": "集めたチェックポイントの数は、画面左下で確認できます。",
+              "ko-KR": "화면 왼쪽 아래에서 수집한 체크포인트 수를 볼 수 있습니다.",
+              "pl-PL": "Liczbę zebranych punktów kontrolnych możesz zobaczyć w lewym dolnym rogu ekranu.",
+              "pt-BR": "Você pode ver quantos checkpoints coletou no canto inferior esquerdo da tela.",
+              "pt-PT": "Pode ver quantos checkpoints recolheu no canto inferior esquerdo do ecrã.",
+              "ru-RU": "В левом нижнем углу экрана можно увидеть, сколько контрольных точек вы собрали.",
+              "tr-TR": "Topladığınız kontrol noktalarının sayısını ekranın sol alt köşesinde görebilirsiniz.",
+              "uk-UA": "У лівому нижньому куті екрана можна побачити, скільки контрольних точок ви зібрали.",
+              "zh-CN": "你可以在屏幕左下角看到你已收集了多少个检查点。",
+              "zh-TW": "你可以在畫面左下角看到你已收集了多少個檢查點。"
+            },
+            "You can see how many checkpoints you have collected in the top left corner of the screen.": {
+              ar: "يمكنك رؤية عدد نقاط التفتيش التي جمعتها في الزاوية العلوية اليسرى من الشاشة.",
+              "de-DE": "Oben links auf dem Bildschirm kannst du sehen, wie viele Kontrollpunkte du gesammelt hast.",
+              "es-ES": "Puedes ver cuántos puntos de control has recogido en la esquina superior izquierda de la pantalla.",
+              "fr-FR": "Vous pouvez voir combien de points de contrôle vous avez collectés dans le coin supérieur gauche de l'écran.",
+              "it-IT": "Puoi vedere quanti checkpoint hai raccolto nell'angolo in alto a sinistra dello schermo.",
+              "ja-JP": "集めたチェックポイントの数は、画面左上で確認できます。",
+              "ko-KR": "화면 왼쪽 위에서 수집한 체크포인트 수를 볼 수 있습니다.",
+              "pl-PL": "Liczbę zebranych punktów kontrolnych możesz zobaczyć w lewym górnym rogu ekranu.",
+              "pt-BR": "Você pode ver quantos checkpoints coletou no canto superior esquerdo da tela.",
+              "pt-PT": "Pode ver quantos checkpoints recolheu no canto superior esquerdo do ecrã.",
+              "ru-RU": "В левом верхнем углу экрана можно увидеть, сколько контрольных точек вы собрали.",
+              "tr-TR": "Topladığınız kontrol noktalarının sayısını ekranın sol üst köşesinde görebilirsiniz.",
+              "uk-UA": "У лівому верхньому куті екрана можна побачити, скільки контрольних точок ви зібрали.",
+              "zh-CN": "你可以在屏幕左上角看到你已收集了多少个检查点。",
+              "zh-TW": "你可以在畫面左上角看到你已收集了多少個檢查點。"
+            },
+            "Reach the finish line to complete the track!": {
+              ar: "صل إلى خط النهاية لإكمال المسار!",
+              "de-DE": "Erreiche die Ziellinie, um die Strecke zu beenden!",
+              "es-ES": "¡Llega a la meta para completar la pista!",
+              "fr-FR": "Atteignez la ligne d'arrivée pour terminer le circuit !",
+              "it-IT": "Raggiungi il traguardo per completare il tracciato!",
+              "ja-JP": "コースを完走するにはゴールに到達してください！",
+              "ko-KR": "트랙을 완주하려면 결승선에 도달하세요!",
+              "pl-PL": "Dotrzyj do linii mety, aby ukończyć trasę!",
+              "pt-BR": "Alcance a linha de chegada para completar a pista!",
+              "pt-PT": "Alcance a linha de chegada para concluir a pista!",
+              "ru-RU": "Достигните финиша, чтобы завершить трассу!",
+              "tr-TR": "Pistini tamamlamak için bitiş çizgisine ulaşın!",
+              "uk-UA": "Досягніть фінішної лінії, щоб завершити трасу!",
+              "zh-CN": "到达终点线即可完成赛道！",
+              "zh-TW": "到達終點線即可完成賽道！"
+            },
+            "The finish line has a red banner.": {
+              ar: "خط النهاية عليه شريط أحمر.",
+              "de-DE": "Die Ziellinie hat ein rotes Banner.",
+              "es-ES": "La línea de meta tiene una banda roja.",
+              "fr-FR": "La ligne d'arrivée a une bannière rouge.",
+              "it-IT": "Il traguardo ha un banner rosso.",
+              "ja-JP": "ゴールには赤いバナーがあります。",
+              "ko-KR": "결승선에는 빨간 배너가 있습니다.",
+              "pl-PL": "Linia mety ma czerwoną wstęgę.",
+              "pt-BR": "A linha de chegada tem uma faixa vermelha.",
+              "pt-PT": "A linha de chegada tem uma faixa vermelha.",
+              "ru-RU": "У финишной линии есть красный баннер.",
+              "tr-TR": "Bitiş çizgisinde kırmızı bir bayrak vardır.",
+              "uk-UA": "У фінішної лінії є червоний банер.",
+              "zh-CN": "终点线有一条红色横幅。",
+              "zh-TW": "終點線有一條紅色橫幅。"
+            },
+            Today: {
+              ar: "اليوم",
+              "de-DE": "Heute",
+              "es-ES": "Hoy",
+              "fr-FR": "Aujourd'hui",
+              "it-IT": "Oggi",
+              "ja-JP": "今日",
+              "ko-KR": "오늘",
+              "pl-PL": "Dzisiaj",
+              "pt-BR": "Hoje",
+              "pt-PT": "Hoje",
+              "ru-RU": "Сегодня",
+              "tr-TR": "Bugün",
+              "uk-UA": "Сьогодні",
+              "zh-CN": "今天",
+              "zh-TW": "今天"
+            },
+            "{0} day ago": {
+              ar: "منذ يوم {0}",
+              "de-DE": "vor {0} Tag",
+              "es-ES": "hace {0} día",
+              "fr-FR": "il y a {0} jour",
+              "it-IT": "{0} giorno fa",
+              "ja-JP": "{0} 日前",
+              "ko-KR": "{0}일 전",
+              "pl-PL": "{0} dzień temu",
+              "pt-BR": "{0} dia atrás",
+              "pt-PT": "{0} dia atrás",
+              "ru-RU": "{0} день назад",
+              "tr-TR": "{0} gün önce",
+              "uk-UA": "{0} день назад",
+              "zh-CN": "{0} 天前",
+              "zh-TW": "{0} 天前"
+            },
+            "{0} days ago": {
+              ar: "منذ {0} أيام",
+              "de-DE": "vor {0} Tagen",
+              "es-ES": "hace {0} días",
+              "fr-FR": "il y a {0} jours",
+              "it-IT": "{0} giorni fa",
+              "ja-JP": "{0} 日前",
+              "ko-KR": "{0}일 전",
+              "pl-PL": "{0} dni temu",
+              "pt-BR": "{0} dias atrás",
+              "pt-PT": "{0} dias atrás",
+              "ru-RU": "{0} дней назад",
+              "tr-TR": "{0} gün önce",
+              "uk-UA": "{0} днів назад",
+              "zh-CN": "{0} 天前",
+              "zh-TW": "{0} 天前"
+            },
+            "{0} month ago": {
+              ar: "منذ شهر {0}",
+              "de-DE": "vor {0} Monat",
+              "es-ES": "hace {0} mes",
+              "fr-FR": "il y a {0} mois",
+              "it-IT": "{0} mese fa",
+              "ja-JP": "{0} ヶ月前",
+              "ko-KR": "{0}개월 전",
+              "pl-PL": "{0} miesiąc temu",
+              "pt-BR": "{0} mês atrás",
+              "pt-PT": "{0} mês atrás",
+              "ru-RU": "{0} месяц назад",
+              "tr-TR": "{0} ay önce",
+              "uk-UA": "{0} місяць назад",
+              "zh-CN": "{0} 个月前",
+              "zh-TW": "{0} 個月前"
+            },
+            "{0} months ago": {
+              ar: "منذ {0} أشهر",
+              "de-DE": "vor {0} Monaten",
+              "es-ES": "hace {0} meses",
+              "fr-FR": "il y a {0} mois",
+              "it-IT": "{0} mesi fa",
+              "ja-JP": "{0} ヶ月前",
+              "ko-KR": "{0}개월 전",
+              "pl-PL": "{0} miesięcy temu",
+              "pt-BR": "{0} meses atrás",
+              "pt-PT": "{0} meses atrás",
+              "ru-RU": "{0} месяцев назад",
+              "tr-TR": "{0} ay önce",
+              "uk-UA": "{0} місяців назад",
+              "zh-CN": "{0} 个月前",
+              "zh-TW": "{0} 個月前"
+            },
+            "{0} year ago": {
+              ar: "منذ سنة {0}",
+              "de-DE": "vor {0} Jahr",
+              "es-ES": "hace {0} año",
+              "fr-FR": "il y a {0} an",
+              "it-IT": "{0} anno fa",
+              "ja-JP": "{0} 年前",
+              "ko-KR": "{0}년 전",
+              "pl-PL": "{0} rok temu",
+              "pt-BR": "{0} ano atrás",
+              "pt-PT": "{0} ano atrás",
+              "ru-RU": "{0} год назад",
+              "tr-TR": "{0} yıl önce",
+              "uk-UA": "{0} рік назад",
+              "zh-CN": "{0} 年前",
+              "zh-TW": "{0} 年前"
+            },
+            "{0} years ago": {
+              ar: "منذ {0} سنوات",
+              "de-DE": "vor {0} Jahren",
+              "es-ES": "hace {0} años",
+              "fr-FR": "il y a {0} ans",
+              "it-IT": "{0} anni fa",
+              "ja-JP": "{0} 年前",
+              "ko-KR": "{0}년 전",
+              "pl-PL": "{0} lat temu",
+              "pt-BR": "{0} anos atrás",
+              "pt-PT": "{0} anos atrás",
+              "ru-RU": "{0} лет назад",
+              "tr-TR": "{0} yıl önce",
+              "uk-UA": "{0} років назад",
+              "zh-CN": "{0} 年前",
+              "zh-TW": "{0} 年前"
+            },
+            "Update {0}": {
+              ar: "تحديث {0}",
+              "de-DE": "Update {0}",
+              "es-ES": "Actualización {0}",
+              "fr-FR": "Mise à jour {0}",
+              "it-IT": "Aggiornamento {0}",
+              "ja-JP": "アップデート {0}",
+              "ko-KR": "업데이트 {0}",
+              "pl-PL": "Aktualizacja {0}",
+              "pt-BR": "Atualização {0}",
+              "pt-PT": "Atualização {0}",
+              "ru-RU": "Обновление {0}",
+              "tr-TR": "Güncelleme {0}",
+              "uk-UA": "Оновлення {0}",
+              "zh-CN": "更新 {0}",
+              "zh-TW": "更新 {0}"
+            },
+            "PolyTrack 0.6.3 adds Track of the Week, a weekly featured track built by the PolyTrack community, along with other improvements such as a reworked Community Tracks screen and a tutorial for new players.": {
+              ar: 'يضيف PolyTrack 0.6.3 ميزة "مسار الأسبوع"، وهي مسار مميز أسبوعيًا صُمم من مجتمع PolyTrack، إلى جانب تحسينات أخرى مثل شاشة "المسارات المجتمعية" المعاد تصميمها ودليل للمبتدئين.',
+              "de-DE": "PolyTrack 0.6.3 bringt „Strecke der Woche“ mit, eine wöchentlich vorgestellte Strecke aus der PolyTrack-Community, zusammen mit weiteren Verbesserungen wie einem überarbeiteten Bildschirm für Community-Strecken und einem Tutorial für neue Spieler.",
+              "es-ES": "PolyTrack 0.6.3 añade Pista de la semana, una pista destacada semanalmente creada por la comunidad de PolyTrack, junto con otras mejoras como una pantalla de Pistas de la comunidad rediseñada y un tutorial para nuevos jugadores.",
+              "fr-FR": "PolyTrack 0.6.3 ajoute la Piste de la semaine, une piste mise en avant chaque semaine par la communauté PolyTrack, ainsi que d'autres améliorations telles qu'un écran des pistes communautaires retravaillé et un tutoriel pour les nouveaux joueurs.",
+              "it-IT": "PolyTrack 0.6.3 aggiunge Percorso della settimana, un percorso in evidenza ogni settimana creato dalla community di PolyTrack, insieme ad altri miglioramenti come una schermata Percorsi della community rinnovata e un tutorial per i nuovi giocatori.",
+              "ja-JP": "PolyTrack 0.6.3 では、PolyTrack コミュニティによって毎週紹介される『今週のトラック』に加え、コミュニティトラック画面の再設計や新規プレイヤー向けのチュートリアルなど、その他の改善も追加されます。",
+              "ko-KR": "PolyTrack 0.6.3에는 PolyTrack 커뮤니티가 매주 선보이는 '이번 주 트랙'이 추가되었으며, 커뮤니티 트랙 화면 개편과 신규 플레이어를 위한 튜토리얼 같은 기타 개선 사항도 포함됩니다.",
+              "pl-PL": "PolyTrack 0.6.3 dodaje Trasę tygodnia, cotygodniowo wyróżnioną trasę stworzoną przez społeczność PolyTrack, wraz z innymi ulepszeniami, takimi jak przeprojektowany ekran Tras społeczności i samouczek dla nowych graczy.",
+              "pt-BR": "O PolyTrack 0.6.3 adiciona a Pista da Semana, uma pista destaque semanalmente criada pela comunidade do PolyTrack, juntamente com outras melhorias, como uma tela de Pistas Comunitárias reformulada e um tutorial para novos jogadores.",
+              "pt-PT": "O PolyTrack 0.6.3 adiciona a Pista da Semana, uma pista em destaque semanalmente criada pela comunidade do PolyTrack, juntamente com outras melhorias, como um ecrã de Pistas da Comunidade reformulado e um tutorial para novos jogadores.",
+              "ru-RU": "PolyTrack 0.6.3 добавляет «Трассу недели» — еженедельно выбранную трассу, созданную сообществом PolyTrack, а также другие улучшения, такие как переработанный экран «Трассы сообщества» и обучение для новых игроков.",
+              "tr-TR": "PolyTrack 0.6.3, PolyTrack topluluğu tarafından her hafta öne çıkarılan bir parkur olan Haftanın Parkuru’nu ve ayrıca Topluluk Parkurları ekranının yeniden tasarlandığı gibi yeni oyuncular için bir öğretici de dahil olmak üzere diğer iyileştirmeleri ekler.",
+              "uk-UA": "PolyTrack 0.6.3 додає «Трек тижня» — щотижня представлений трек, створений спільнотою PolyTrack, а також інші покращення, зокрема перероблений екран «Треки спільноти» та навчальний посібник для нових гравців.",
+              "zh-CN": "PolyTrack 0.6.3 增加了“本周赛道”——由 PolyTrack 社区每周精选的一条赛道，以及其他改进，例如重新设计的“社区赛道”界面和面向新玩家的教程。",
+              "zh-TW": "PolyTrack 0.6.3 新增「本週賽道」——由 PolyTrack 社群每週精選的一條賽道，以及其他改進，例如重新設計的「社區賽道」畫面和適用於新玩家的教學。"
+            },
+            "Terms & Privacy": {
+              ar: "الشروط والخصوصية",
+              "de-DE": "Nutzungsbedingungen & Datenschutz",
+              "es-ES": "Términos y privacidad",
+              "fr-FR": "Conditions et confidentialité",
+              "it-IT": "Termini e privacy",
+              "ja-JP": "利用規約とプライバシー",
+              "ko-KR": "이용 약관 및 개인정보",
+              "pl-PL": "Regulamin i prywatność",
+              "pt-BR": "Termos e privacidade",
+              "pt-PT": "Termos e privacidade",
+              "ru-RU": "Условия и конфиденциальность",
+              "tr-TR": "Şartlar ve Gizlilik",
+              "uk-UA": "Умови та конфіденційність",
+              "zh-CN": "条款与隐私",
+              "zh-TW": "條款與隱私"
+            },
+            "Read about what data is collected and how it is used.": {
+              ar: "اقرأ عن البيانات التي يتم جمعها وكيفية استخدامها.",
+              "de-DE": "Lesen Sie, welche Daten erfasst werden und wie sie verwendet werden.",
+              "es-ES": "Lee qué datos se recopilan y cómo se utilizan.",
+              "fr-FR": "Découvrez quelles données sont collectées et comment elles sont utilisées.",
+              "it-IT": "Scopri quali dati vengono raccolti e come vengono utilizzati.",
+              "ja-JP": "どのデータが収集され、どのように使用されるかをご確認ください。",
+              "ko-KR": "어떤 데이터가 수집되고 어떻게 사용되는지 확인하세요.",
+              "pl-PL": "Dowiedz się, jakie dane są zbierane i jak są wykorzystywane.",
+              "pt-BR": "Leia quais dados são coletados e como eles são usados.",
+              "pt-PT": "Saiba que dados são recolhidos e como são utilizados.",
+              "ru-RU": "Узнайте, какие данные собираются и как они используются.",
+              "tr-TR": "Hangi verilerin toplandığını ve nasıl kullanıldığını okuyun.",
+              "uk-UA": "Дізнайтеся, які дані збираються і як вони використовуються.",
+              "zh-CN": "了解会收集哪些数据以及如何使用。",
+              "zh-TW": "了解會收集哪些資料以及如何使用。"
+            },
+            "Read about the terms you must agree to in order to play the game.": {
+              ar: "اقرأ الشروط التي يجب أن توافق عليها للعب اللعبة.",
+              "de-DE": "Lesen Sie die Bedingungen, denen Sie zustimmen müssen, um das Spiel zu spielen.",
+              "es-ES": "Lee los términos que debes aceptar para poder jugar.",
+              "fr-FR": "Consultez les conditions que vous devez accepter pour jouer au jeu.",
+              "it-IT": "Leggi i termini che devi accettare per poter giocare.",
+              "ja-JP": "ゲームをプレイするために同意する必要がある利用規約をご確認ください。",
+              "ko-KR": "게임을 플레이하려면 동의해야 하는 약관을 확인하세요.",
+              "pl-PL": "Przeczytaj warunki, które musisz zaakceptować, aby grać.",
+              "pt-BR": "Leia os termos que você deve aceitar para jogar.",
+              "pt-PT": "Leia os termos que tem de aceitar para jogar.",
+              "ru-RU": "Ознакомьтесь с условиями, с которыми необходимо согласиться, чтобы играть.",
+              "tr-TR": "Oyunu oynamak için kabul etmeniz gereken şartları okuyun.",
+              "uk-UA": "Ознайомтеся з умовами, з якими потрібно погодитися, щоб грати.",
+              "zh-CN": "了解游玩游戏前必须同意的条款。",
+              "zh-TW": "了解遊玩遊戲前必須同意的條款。"
+            },
+            "Manage Consent": {
+              ar: "إدارة الموافقة",
+              "de-DE": "Einwilligung verwalten",
+              "es-ES": "Gestionar consentimiento",
+              "fr-FR": "Gérer le consentement",
+              "it-IT": "Gestisci consenso",
+              "ja-JP": "同意を管理",
+              "ko-KR": "동의 관리",
+              "pl-PL": "Zarządzaj zgodą",
+              "pt-BR": "Gerenciar Consentimento",
+              "pt-PT": "Gerenciar Consentimento",
+              "ru-RU": "Управление согласием",
+              "tr-TR": "İzinleri Yönet",
+              "uk-UA": "Керування згодою",
+              "zh-CN": "管理同意",
+              "zh-TW": "管理同意"
+            },
+            "Manage your consent choices for data collection and personalized ads.": {
+              ar: "قم بإدارة خيارات موافقتك لجمع البيانات والإعلانات المخصصة.",
+              "de-DE": "Verwalten Sie Ihre Einwilligungsoptionen für Datenerfassung und personalisierte Werbung.",
+              "es-ES": "Gestiona tus opciones de consentimiento para la recopilación de datos y los anuncios personalizados.",
+              "fr-FR": "Gérez vos choix de consentement pour la collecte de données et les publicités personnalisées.",
+              "it-IT": "Gestisci le tue scelte di consenso per la raccolta dei dati e gli annunci personalizzati.",
+              "ja-JP": "データ収集とパーソナライズド広告に関する同意の選択を管理します。",
+              "ko-KR": "데이터 수집 및 맞춤형 광고에 대한 동의 선택을 관리하세요.",
+              "pl-PL": "Zarządzaj ustawieniami zgody dotyczącymi zbierania danych i spersonalizowanych reklam.",
+              "pt-BR": "Gerencie suas opções de consentimento para coleta de dados e anúncios personalizados.",
+              "pt-PT": "Gerir as suas opções de consentimento para recolha de dados e anúncios personalizados.",
+              "ru-RU": "Управляйте настройками согласия на сбор данных и персонализированную рекламу.",
+              "tr-TR": "Veri toplama ve kişiselleştirilmiş reklamlar için rıza tercihlerinizi yönetin.",
+              "uk-UA": "Керуйте своїми параметрами згоди на збір даних і персоналізовану рекламу.",
+              "zh-CN": "管理您对数据收集和个性化广告的同意选项。",
+              "zh-TW": "管理您對資料收集和個人化廣告的同意選項。"
+            },
+            "Failed to open consent flow": {
+              ar: "فشل في فتح تدفق الموافقة",
+              "de-DE": "Fehler beim Öffnen des Einwilligungsprozesses",
+              "es-ES": "Error al abrir el flujo de consentimiento",
+              "fr-FR": "Échec de l'ouverture du flux de consentement",
+              "it-IT": "Impossibile aprire il flusso di consenso",
+              "ja-JP": "同意設定を開けませんでした",
+              "ko-KR": "동의 흐름을 열지 못했습니다",
+              "pl-PL": "Nie można otworzyć procesu zgody",
+              "pt-BR": "Falha ao abrir o fluxo de consentimento",
+              "pt-PT": "Falha ao abrir o fluxo de consentimento",
+              "ru-RU": "Не удалось открыть процесс согласия",
+              "tr-TR": "Rıza akışını açma başarısız oldu",
+              "uk-UA": "Не вдалося відкрити процес згоди",
+              "zh-CN": "无法打开同意流程",
+              "zh-TW": "無法打開同意流程"
+            },
+            "Track of the Week": {
+              ar: "مسار الأسبوع",
+              "de-DE": "Strecke der Woche",
+              "es-ES": "Pista de la semana",
+              "fr-FR": "Piste de la semaine",
+              "it-IT": "Percorso della settimana",
+              "ja-JP": "今週のトラック",
+              "ko-KR": "이번 주 트랙",
+              "pl-PL": "Trasa tygodnia",
+              "pt-BR": "Pista da Semana",
+              "pt-PT": "Pista da Semana",
+              "ru-RU": "Трасса недели",
+              "tr-TR": "Haftanın parkuru",
+              "uk-UA": "Трек тижня",
+              "zh-CN": "本周赛道",
+              "zh-TW": "本週賽道"
+            },
+            "By {0}": {
+              ar: "من قِبل {0}",
+              "de-DE": "Von {0}",
+              "es-ES": "Por {0}",
+              "fr-FR": "Par {0}",
+              "it-IT": "Di {0}",
+              "ja-JP": "{0} 作",
+              "ko-KR": "{0} 제작",
+              "pl-PL": "Autor: {0}",
+              "pt-BR": "Por {0}",
+              "pt-PT": "Por {0}",
+              "ru-RU": "Автор: {0}",
+              "tr-TR": "{0} tarafından",
+              "uk-UA": "Від {0}",
+              "zh-CN": "作者：{0}",
+              "zh-TW": "作者：{0}"
+            },
+            "There is currently no Track of the Week.": {
+              ar: "لا يوجد حاليًا مسار للأسبوع.",
+              "de-DE": "Derzeit gibt es keine Strecke der Woche.",
+              "es-ES": "Actualmente no hay una pista de la semana.",
+              "fr-FR": "Il n'y a actuellement aucune piste de la semaine.",
+              "it-IT": "Al momento non c'è un percorso della settimana.",
+              "ja-JP": "現在、今週のトラックはありません。",
+              "ko-KR": "현재 이번 주 트랙이 없습니다.",
+              "pl-PL": "Obecnie nie ma trasy tygodnia.",
+              "pt-BR": "No momento, não há uma pista da semana.",
+              "pt-PT": "De momento, não existe nenhuma pista da semana.",
+              "ru-RU": "В настоящее время нет трассы недели.",
+              "tr-TR": "Şu anda Haftanın Parkuru yok.",
+              "uk-UA": "Наразі немає треку тижня.",
+              "zh-CN": "目前没有本周赛道。",
+              "zh-TW": "目前沒有本週賽道。"
+            },
+            "Please check again later.": {
+              ar: "يرجى التحقق مرة أخرى لاحقًا.",
+              "de-DE": "Bitte versuchen Sie es später erneut.",
+              "es-ES": "Por favor, vuelve a comprobarlo más tarde.",
+              "fr-FR": "Veuillez revenir plus tard.",
+              "it-IT": "Per favore, controlla di nuovo più tardi.",
+              "ja-JP": "後でもう一度確認してください。",
+              "ko-KR": "나중에 다시 확인해 주세요.",
+              "pl-PL": "Sprawdź ponownie później.",
+              "pt-BR": "Por favor, verifique novamente mais tarde.",
+              "pt-PT": "Por favor, volte a verificar mais tarde.",
+              "ru-RU": "Пожалуйста, проверьте позже.",
+              "tr-TR": "Lütfen daha sonra tekrar kontrol edin.",
+              "uk-UA": "Будь ласка, перевірте пізніше.",
+              "zh-CN": "请稍后再查看。",
+              "zh-TW": "請稍後再查看。"
+            },
+            "Error: Failed to load Track of the Week": {
+              ar: "خطأ: فشل تحميل مسار الأسبوع",
+              "de-DE": "Fehler: Strecke der Woche konnte nicht geladen werden",
+              "es-ES": "Error: No se pudo cargar la pista de la semana",
+              "fr-FR": "Erreur : échec du chargement de la piste de la semaine",
+              "it-IT": "Errore: impossibile caricare il percorso della settimana",
+              "ja-JP": "エラー: 今週のトラックの読み込みに失敗しました",
+              "ko-KR": "오류: 이번 주 트랙을 불러오지 못했습니다",
+              "pl-PL": "Błąd: Nie udało się wczytać trasy tygodnia",
+              "pt-BR": "Erro: Falha ao carregar a Pista da Semana",
+              "pt-PT": "Erro: Falha ao carregar a Pista da Semana",
+              "ru-RU": "Ошибка: не удалось загрузить трассу недели",
+              "tr-TR": "Hata: Haftanın parkuru yüklenemedi",
+              "uk-UA": "Помилка: не вдалося завантажити трек тижня",
+              "zh-CN": "错误：无法加载本周赛道",
+              "zh-TW": "錯誤：無法載入本週賽道"
+            },
+            "Please check your internet connection and try again": {
+              ar: "يرجى التحقق من اتصالك بالإنترنت والمحاولة مرة أخرى",
+              "de-DE": "Bitte überprüfen Sie Ihre Internetverbindung und versuchen Sie es erneut",
+              "es-ES": "Comprueba tu conexión a internet y vuelve a intentarlo",
+              "fr-FR": "Veuillez vérifier votre connexion Internet et réessayer",
+              "it-IT": "Controlla la tua connessione a Internet e riprova",
+              "ja-JP": "インターネット接続を確認して、もう一度お試しください",
+              "ko-KR": "인터넷 연결을 확인한 후 다시 시도하세요",
+              "pl-PL": "Sprawdź połączenie z internetem i spróbuj ponownie",
+              "pt-BR": "Verifique sua conexão com a internet e tente novamente",
+              "pt-PT": "Verifique a sua ligação à Internet e tente novamente",
+              "ru-RU": "Проверьте подключение к интернету и попробуйте снова",
+              "tr-TR": "Lütfen internet bağlantınızı kontrol edip tekrar deneyin",
+              "uk-UA": "Перевірте підключення до інтернету та спробуйте ще раз",
+              "zh-CN": "请检查你的网络连接并重试",
+              "zh-TW": "請檢查您的網路連線並再試一次"
+            },
+            "Unofficial versions of the game cannot access Track of the Week": {
+              ar: "الإصدارات غير الرسمية من اللعبة لا يمكنها الوصول إلى مسار الأسبوع",
+              "de-DE": "Inoffizielle Versionen des Spiels können nicht auf die Strecke der Woche zugreifen",
+              "es-ES": "Las versiones no oficiales del juego no pueden acceder a la pista de la semana",
+              "fr-FR": "Les versions non officielles du jeu ne peuvent pas accéder à la piste de la semaine",
+              "it-IT": "Le versioni non ufficiali del gioco non possono accedere al percorso della settimana",
+              "ja-JP": "非公式版のゲームでは今週のトラックにアクセスできません",
+              "ko-KR": "비공식 버전의 게임에서는 이번 주 트랙에 접근할 수 없습니다",
+              "pl-PL": "Nieoficjalne wersje gry nie mają dostępu do trasy tygodnia",
+              "pt-BR": "Versões não oficiais do jogo não podem acessar a Pista da Semana",
+              "pt-PT": "Versões não oficiais do jogo não podem aceder à Pista da Semana",
+              "ru-RU": "Неофициальные версии игры не могут получить доступ к трассе недели",
+              "tr-TR": "Oyunun resmi olmayan sürümleri Haftanın parkuruna erişemez",
+              "uk-UA": "Неофіційні версії гри не можуть отримати доступ до треку тижня",
+              "zh-CN": "非官方版本的游戏无法访问本周赛道",
+              "zh-TW": "非官方版本的遊戲無法存取本週賽道"
+            },
+            Retry: {
+              ar: "إعادة المحاولة",
+              "de-DE": "Erneut versuchen",
+              "es-ES": "Reintentar",
+              "fr-FR": "Réessayer",
+              "it-IT": "Riprova",
+              "ja-JP": "再試行",
+              "ko-KR": "다시 시도",
+              "pl-PL": "Spróbuj ponownie",
+              "pt-BR": "Tentar novamente",
+              "pt-PT": "Tentar novamente",
+              "ru-RU": "Повторить",
+              "tr-TR": "Tekrar dene",
+              "uk-UA": "Спробувати знову",
+              "zh-CN": "重试",
+              "zh-TW": "重試"
+            },
+            "Multiplayer is experimental!\nYou may experience connectivity issues or other problems.": {
+              ar: "اللعب الجماعي تجريبي!\nقد تواجه مشكلات في الاتصال أو مشاكل أخرى.",
+              "de-DE": "Mehrspieler ist experimentell!\nEs können Verbindungsprobleme oder andere Probleme auftreten.",
+              "es-ES": "¡El modo multijugador es experimental!\nPuede que experimentes problemas de conectividad u otros problemas.",
+              "fr-FR": "Le multijoueur est expérimental !\nVous pouvez rencontrer des problèmes de connectivité ou d'autres problèmes.",
+              "it-IT": "La modalità multiplayer è sperimentale!\nPotresti riscontrare problemi di connettività o altri problemi.",
+              "ja-JP": "マルチプレイヤーは実験的機能です！\n接続の問題やその他の問題が発生する可能性があります。",
+              "ko-KR": "멀티플레이어는 실험적 기능입니다!\n연결 문제 또는 기타 문제가 발생할 수 있습니다.",
+              "pl-PL": "Tryb wieloosobowy jest eksperymentalny!\nMogą wystąpić problemy z łącznością lub inne problemy.",
+              "pt-BR": "O modo multijogador é experimental!\nVocê pode enfrentar problemas de conectividade ou outros problemas.",
+              "pt-PT": "O modo multijogador é experimental!\nPode experienciar problemas de conectividade ou outros problemas.",
+              "ru-RU": "Многопользовательский режим является экспериментальным!\nВы можете столкнуться с проблемами подключения или другими проблемами.",
+              "tr-TR": "Çok oyunculu mod deneyseldir!\nBağlantı sorunları veya başka problemler yaşayabilirsiniz.",
+              "uk-UA": "Багатокористувацький режим є експериментальним!\nВи можете зіткнутися з проблемами підключення або іншими проблемами.",
+              "zh-CN": "多人模式是实验性功能！\n您可能会遇到连接问题或其他问题。",
+              "zh-TW": "多人模式為實驗性功能！\n您可能會遇到連線問題或其他問題。"
+            },
+            "Error: Incompatible mods": {
+              ar: "خطأ: تعديلات غير متوافقة",
+              "de-DE": "Fehler: Inkompatible Mods",
+              "es-ES": "Error: Mods incompatibles",
+              "fr-FR": "Erreur : Mods incompatibles",
+              "it-IT": "Errore: Mod incompatibili",
+              "ja-JP": "エラー: 互換性のないMOD",
+              "ko-KR": "오류: 호환되지 않는 모드",
+              "pl-PL": "Błąd: Niekompatybilne mody",
+              "pt-BR": "Erro: Mods incompatíveis",
+              "pt-PT": "Erro: Mods incompatíveis",
+              "ru-RU": "Ошибка: Несовместимые моды",
+              "tr-TR": "Hata: Uyumsuz modlar",
+              "uk-UA": "Помилка: Несумісні моди",
+              "zh-CN": "错误: 不兼容的模组",
+              "zh-TW": "錯誤: 不相容的模組"
             },
             "Update 0.6.0": {
                 ar: "تحديث 0.6.0",
@@ -37784,7 +38900,7 @@ window.polytrackModConfiguration = {
             }, {
                 title: "1000%",
                 value: "10"
-            } ], R.A.GhostOpacity), C.get(this, ms, "m", Gs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Default camera"), [ {
+            } ], R.A.GhostOpacity), window.__misoGhostOffset && window.__misoGhostOffset.installSettings(C.get(this, ks, "f")), C.get(this, ms, "m", Gs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Default camera"), [ {
                 title: gs.getFromLanguage(C.get(this, Cs, "f"), "Default"),
                 value: "false"
             }, {
@@ -37858,7 +38974,7 @@ window.polytrackModConfiguration = {
             }, {
                 title: gs.getFromLanguage(C.get(this, Cs, "f"), "Right"),
                 value: "true"
-            } ], R.A.TouchSteeringSide), C.get(this, ms, "m", Ds).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Graphics")), 
+            } ], R.A.TouchSteeringSide), window.GhostDelta && window.GhostDelta.installSettings(C.get(this, ks, "f")), C.get(this, ms, "m", Ds).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Graphics")), 
             C.get(this, ms, "m", Gs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Shadows"), [ {
                 title: gs.getFromLanguage(C.get(this, Cs, "f"), "Off"),
                 value: "0",
@@ -38061,7 +39177,7 @@ window.polytrackModConfiguration = {
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move forwards"), KeyBind.SpectatorMoveForwards), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move backwards"), KeyBind.SpectatorMoveBackwards), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move left"), KeyBind.SpectatorMoveLeft), 
-            C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move right"), KeyBind.SpectatorMoveRight), 
+            C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move right"), KeyBind.SpectatorMoveRight), C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move up"), KeyBind.SpectatorMoveUp), C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Move down"), KeyBind.SpectatorMoveDown), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Speed modifier"), KeyBind.SpectatorSpeedModifier), 
             C.get(this, ms, "m", Bs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Replay")), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Step forward"), KeyBind.PreviewStepForward), 
@@ -38231,6 +39347,9 @@ window.polytrackModConfiguration = {
                 _row.appendChild(_wrap);
                 _container.appendChild(_row);
             })();
+            window.__misoClipStore && window.__misoClipStore.installSettings(C.get(this, ks, "f"));
+            if (window.__misoStopwatch) C.get(this, ms, "m", Ds).call(this, "Green timer"), window.__misoStopwatch.installSettings(C.get(this, ks, "f"));
+            if (window.__misoLooks) C.get(this, ms, "m", Ds).call(this, "Name paint and hat"), window.__misoLooks.installSettings(C.get(this, ks, "f"));
             C.get(this, ms, "m", Ds).call(this, "Medals");
             (() => {
                 const _container = C.get(this, ks, "f");
@@ -38805,7 +39924,7 @@ window.polytrackModConfiguration = {
                 e.title = w.name, y.appendChild(e);
             }
             const x = document.createElement("span");
-            if (x.className = "name", x.textContent = t, y.appendChild(x), s) {
+            if (x.className = "name", x.textContent = t, window.__misoLooks && window.__misoLooks.paint(x, { nickname: t, frames: i.numberOfFrames, isSelf: s }), y.appendChild(x), s) {
                 const e = document.createElement("span");
                 e.className = "self", e.textContent = "(" + C.get(this, Zs, "f").get("You") + ")", 
                 y.appendChild(e);
@@ -38814,7 +39933,10 @@ window.polytrackModConfiguration = {
             (function() {
                 var _d = submittedAt ? new Date(submittedAt) : null;
                 if (_d && !isNaN(_d)) {
-                    var _dateStr = _d.getMonth() + 1 + "/" + _d.getDate() + "/" + _d.getFullYear();
+                    // 0.6.3: relative time ("2 days ago"), exact time on hover
+                    var _loc = C.get(this, Zs, "f"), _days = Math.floor((Date.now() - _d.getTime()) / 864e5), _months = Math.floor(_days / 30), _years = Math.floor(_months / 12);
+                    var _dateStr = _days <= 0 ? _loc.get("Today") : 1 == _days ? _loc.get("{0} day ago", [ "1" ]) : 0 == _months ? _loc.get("{0} days ago", [ _days.toString() ]) : 1 == _months ? _loc.get("{0} month ago", [ "1" ]) : 0 == _years ? _loc.get("{0} months ago", [ _months.toString() ]) : 1 == _years ? _loc.get("{0} year ago", [ "1" ]) : _loc.get("{0} years ago", [ _years.toString() ]);
+                    S.title = _d.toLocaleString();
                     if (a == To.Y.Pending) {
                         S.innerHTML = '<img src="images/state_pending.svg">';
                         S.prepend(document.createTextNode(_dateStr));
@@ -40242,13 +41364,14 @@ window.polytrackModConfiguration = {
             L.target = "_blank", L.innerHTML = '<img className="button-icon" src="images/paper.svg">', 
             L.appendChild(document.createTextNode(" " + C.get(this, yc, "f").get("Privacy Policy"))), 
             C.get(this, Bc, "f").appendChild(L), C.get(this, Gc, "f").push(L);
+            window.__misoCredits && window.__misoCredits.addButton(C.get(this, Bc, "f"), C.get(this, Gc, "f"), () => n.playUIClick());
         }, Kc = function(e) {
             C.get(this, Mc, "f").innerHTML = "";
             const t = document.createElement("a");
             t.href = "https://kodub.com", t.target = "_blank", t.textContent = "https://kodub.com", 
             C.get(this, Mc, "f").appendChild(t);
             const n = document.createElement("a");
-            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 7.1.0, polytrack 0.6.0", 
+            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 8.0.0, polytrack 0.6.3", 
             C.get(this, Mc, "f").appendChild(n);
         }, qc = function() {
             C.get(this, zc, "f")?.classList.add("hidden"), C.get(this, Nc, "f").classList.add("hidden");
@@ -40377,7 +41500,7 @@ window.polytrackModConfiguration = {
                 const n = C.get(this, ih, "f").getStartTransform();
                 if (null == n) throw new Error("Start transform is null");
                 C.set(this, ph, new VisualCar(C.get(this, nh, "f"), n, t, null, C.get(this, ch, "f"), C.get(this, hh, "f"), C.get(this, rh, "f"), C.get(this, ih, "f"), e, C.get(this, lh, "f"), null), "f"), 
-                C.get(this, ph, "f").audioVolume = 0, C.get(this, ph, "f").start();
+                C.get(this, ph, "f").audioVolume = 0, window.__misoLooks && window.__misoLooks.tagCar(C.get(this, ph, "f"), { isSelf: !0 }), C.get(this, ph, "f").start();
             }
         };
         const gh = class {
@@ -40569,8 +41692,8 @@ window.polytrackModConfiguration = {
                 "Download") : null;
             }
             cleanUpRecords() {
-                const e = C.get(this, Bh, "f").loadRecordTracks();
-                for (const t of e) C.get(this, Gh, "f").isOfficialTrack(t) || C.get(this, Gh, "f").isCommunityTrack(t) || C.get(this, Gh, "f").isCustomTrack(t) || C.get(this, Bh, "f").deleteAllRecordsForTrack(t);
+                const e = C.get(this, Bh, "f").loadRecordTracks(), totw = C.get(this, Bh, "f").loadTrackOfTheWeekId();
+                for (const t of e) C.get(this, Gh, "f").isOfficialTrack(t) || C.get(this, Gh, "f").isCommunityTrack(t) || C.get(this, Gh, "f").isCustomTrack(t) || t == totw || C.get(this, Bh, "f").deleteAllRecordsForTrack(t);
             }
             getRecordTime(e, t) {
                 const n = this.getRecord(e, t);
@@ -42348,6 +43471,20 @@ window.polytrackModConfiguration = {
                 }
                 return "official";
             }
+            saveTrackOfTheWeekId(e) {
+                try {
+                    C.get(this, Id, "f").setItem("polytrack_v5_prod_totw_id", e);
+                } catch (e) {
+                    console.error(e);
+                }
+            }
+            loadTrackOfTheWeekId() {
+                try {
+                    return C.get(this, Id, "f").getItem("polytrack_v5_prod_totw_id");
+                } catch (e) {
+                    return console.error(e), null;
+                }
+            }
             saveUnlockedCarStyles(e, t, n) {
                 try {
                     const i = e.map(e => e), r = t.map(e => e), a = n.map(e => e);
@@ -42969,11 +44106,72 @@ window.polytrackModConfiguration = {
         wu = new WeakMap, xu = new WeakMap, Su = new WeakMap, ku = new WeakMap;
         const Tu = class {
             constructor() {
-                this.determinismState = Js.Uninitialized, wu.set(this, 2e4), xu.set(this, 6e4), 
-                Su.set(this, 1e4), ku.set(this, "v6/");
+                this.determinismState = Js.Uninitialized, wu.set(this, 2e4), xu.set(this, 6e4),
+                Su.set(this, 1e4), ku.set(this, "v6/"), window.__misoApi = this;
+            }
+            // 0.6.3 Track of the Week. vps.kodub.com refuses other sites, so its
+            // track and image links are fetched through the same proxy as the leaderboard.
+            async getTrackOfTheWeek() {
+                const e = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "trackOfTheWeek?version=0.6.3", proxied = u => u.replace(/^https:\/\/vps\.kodub\.com\//, "https://ptproxy.cwcinc.dev/");
+                return new Promise((t, n) => {
+                    const i = new XMLHttpRequest;
+                    i.timeout = C.get(this, Su, "f"), i.overrideMimeType("text/plain"), i.onreadystatechange = () => {
+                        if (i.readyState == XMLHttpRequest.DONE) if (200 == i.status) try {
+                            const e = JSON.parse(i.responseText);
+                            if (null == e || "object" != typeof e) return void n(new Error("Response is not an object"));
+                            if (!("serverTime" in e) || "string" != typeof e.serverTime) return void n(new Error("ServerTime is not a string"));
+                            const r = new Date(e.serverTime);
+                            if (isNaN(r.getTime())) return void n(new Error("ServerTime is not a valid date"));
+                            if (!("current" in e) || "object" != typeof e.current) return void n(new Error("Current field is not an object"));
+                            const a = e.current;
+                            if (null == a) return void t({
+                                current: null
+                            });
+                            if ("string" != typeof a.trackId) return void n(new Error("Track id is not a string"));
+                            if ("string" != typeof a.name) return void n(new Error("Name is not a string"));
+                            if ("string" != typeof a.author && null !== a.author) return void n(new Error("Author is not a string or null"));
+                            if (!Number.isSafeInteger(a.environment)) return void n(new Error("Environment is not a number"));
+                            if ("string" != typeof a.thumbnailUrl || "string" != typeof a.trackUrl || "string" != typeof a.endTime) return void n(new Error("Invalid track of the week urls"));
+                            if (null != a.coverUrl && "string" != typeof a.coverUrl) return void n(new Error("CoverUrl is not a string or null"));
+                            const s = new Date(a.endTime), o = new Date(s.getTime() + (Date.now() - r.getTime()));
+                            t({
+                                current: {
+                                    trackId: a.trackId,
+                                    trackMetadata: {
+                                        name: a.name,
+                                        author: a.author,
+                                        lastModified: null == a.lastModified ? null : new Date(a.lastModified)
+                                    },
+                                    environment: a.environment,
+                                    thumbnailUrl: proxied(a.thumbnailUrl) + "?version=0.6.3",
+                                    coverUrl: null == a.coverUrl ? null : proxied(a.coverUrl) + "?version=0.6.3",
+                                    trackUrl: proxied(a.trackUrl) + "?version=0.6.3",
+                                    endTime: s,
+                                    clientEndTime: o
+                                }
+                            });
+                        } catch (e) {
+                            n(new Error("Unknown error: " + String(e)));
+                        } else n(new Error("Failed to connect to server"));
+                    }, i.open("GET", e, !0), i.send();
+                });
+            }
+            async loadTrackCodeFromUrl(e) {
+                const t = new AbortController, n = setTimeout(() => {
+                    t.abort();
+                }, C.get(this, Su, "f"));
+                try {
+                    const n = await fetch(e, {
+                        signal: t.signal
+                    });
+                    if (!n.ok) throw new Error("Failed to load track code from URL");
+                    return await n.text();
+                } finally {
+                    clearTimeout(n);
+                }
             }
             getLeaderboard(e, t, n, i, r) {
-                let a = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "leaderboard?version=0.6.0&trackId=" + t + "&skip=" + n.toString() + "&amount=" + i.toString() + "&onlyVerified=" + r.toString();
+                let a = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "leaderboard?version=0.6.3&trackId=" + t + "&skip=" + n.toString() + "&amount=" + i.toString() + "&onlyVerified=" + r.toString();
                 return this.determinismState == Js.Ok && (a += "&userTokenHash=" + encodeURIComponent(e)), 
                 new Promise((t, n) => {
                     const i = new XMLHttpRequest;
@@ -43012,9 +44210,10 @@ window.polytrackModConfiguration = {
                                     nickname: t.nickname,
                                     countryCode: i,
                                     time: new yt.A(t.frames),
+                                    date: "string" == typeof t.time ? new Date(t.time) : null,
                                     carStyle: jt.A.deserializeSafe(t.carStyle),
                                     verifiedState: t.verifiedState,
-                                    isSelf: t.userId == e,
+                                    isSelf: (window.__misoLooks && window.__misoLooks.seen(t.userId, t.nickname, t.frames), t.userId == e),
                                     submittedAt: t.time ?? null
                                 });
                             }
@@ -43048,7 +44247,7 @@ window.polytrackModConfiguration = {
                 });
             }
             getLeaderboardUserEntry(e, t, n) {
-                const i = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "leaderboardUserEntry?version=0.6.0&trackId=" + t + "&userTokenHash=" + encodeURIComponent(e) + "&onlyVerified=" + n.toString();
+                const i = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "leaderboardUserEntry?version=0.6.3&trackId=" + t + "&userTokenHash=" + encodeURIComponent(e) + "&onlyVerified=" + n.toString();
                 return new Promise((e, t) => {
                     const n = new XMLHttpRequest;
                     n.timeout = C.get(this, wu, "f"), n.overrideMimeType("text/plain"), n.onreadystatechange = () => {
@@ -43077,7 +44276,7 @@ window.polytrackModConfiguration = {
                 });
             }
             getRecordings(e) {
-                const t = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "recordings?version=0.6.0&ids=" + e.join(",");
+                const t = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "recordings?version=0.6.3&ids=" + e.join(",");
                 return new Promise((e, n) => {
                     if (this.determinismState != Js.Ok) n(new Error("Getting recordings not allowed")); else {
                         const i = new XMLHttpRequest;
@@ -43125,7 +44324,7 @@ window.polytrackModConfiguration = {
                         const h = o.serialize();
                         if (h.length >= C.get(this, Su, "f")) c(new Error("Recording is too large")); else {
                             const o = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "leaderboard";
-                            let d = "version=0.6.0&userToken=" + encodeURIComponent(e) + "&nickname=" + encodeURIComponent(t) + (null == n ? "" : "&countryCode=" + encodeURIComponent(n)) + "&carStyle=" + i.serialize() + "&trackId=" + r + "&frames=" + s.numberOfFrames.toString() + "&recording=" + h;
+                            let d = "version=0.6.3&userToken=" + encodeURIComponent(e) + "&nickname=" + encodeURIComponent(t) + (null == n ? "" : "&countryCode=" + encodeURIComponent(n)) + "&carStyle=" + i.serialize() + "&trackId=" + r + "&frames=" + s.numberOfFrames.toString() + "&recording=" + h;
                             null != a && (d += "&onlyVerified=" + a.toString());
                             const u = new XMLHttpRequest;
                             u.timeout = C.get(this, wu, "f"), u.overrideMimeType("text/plain"), u.onreadystatechange = () => {
@@ -43173,7 +44372,7 @@ window.polytrackModConfiguration = {
             }
             submitUserProfile(e, t, n, i) {
                 return new Promise((r, a) => {
-                    const s = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "user", o = "version=0.6.0&userToken=" + encodeURIComponent(e) + "&nickname=" + encodeURIComponent(t) + (null == n ? "" : "&countryCode=" + encodeURIComponent(n)) + "&carStyle=" + i.serialize(), l = new XMLHttpRequest;
+                    const s = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "user", o = "version=0.6.3&userToken=" + encodeURIComponent(e) + "&nickname=" + encodeURIComponent(t) + (null == n ? "" : "&countryCode=" + encodeURIComponent(n)) + "&carStyle=" + i.serialize(), l = new XMLHttpRequest;
                     l.timeout = C.get(this, wu, "f"), l.overrideMimeType("text/plain"), l.onreadystatechange = () => {
                         4 == l.readyState && (200 == l.status ? r() : a(new Error("Failed to connect to server")));
                     }, l.open("POST", s, !0), l.setRequestHeader("Content-Type", "application/x-www-form-urlencoded"), 
@@ -43183,7 +44382,7 @@ window.polytrackModConfiguration = {
             verifyRecordings(e, t, n, i, r) {
                 return new Promise((a, s) => {
                     if (this.determinismState != Js.Ok) s(new Error("Submit not allowed")); else {
-                        const o = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "verifyRecordings", l = "version=0.6.0&userToken=" + encodeURIComponent(e) + (null != t ? "&trackId=" + t : "") + "&maxFrames=" + n.toString() + "&getEstimatedRemaining=" + i.toString() + "&recordings=" + encodeURIComponent(JSON.stringify(r)), c = new XMLHttpRequest;
+                        const o = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "verifyRecordings", l = "version=0.6.3&userToken=" + encodeURIComponent(e) + (null != t ? "&trackId=" + t : "") + "&maxFrames=" + n.toString() + "&getEstimatedRemaining=" + i.toString() + "&recordings=" + encodeURIComponent(JSON.stringify(r)), c = new XMLHttpRequest;
                         c.timeout = C.get(this, xu, "f"), c.overrideMimeType("text/plain"), c.onreadystatechange = () => {
                             if (4 == c.readyState) if (200 == c.status) try {
                                 if ("" == c.responseText) return void a({
@@ -43230,7 +44429,7 @@ window.polytrackModConfiguration = {
             }
             getUser(e) {
                 return new Promise((t, n) => {
-                    const i = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "user?version=0.6.0&userToken=" + encodeURIComponent(e), r = new XMLHttpRequest;
+                    const i = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "user?version=0.6.3&userToken=" + encodeURIComponent(e), r = new XMLHttpRequest;
                     r.timeout = C.get(this, wu, "f"), r.overrideMimeType("text/plain"), r.onreadystatechange = () => {
                         if (r.readyState == XMLHttpRequest.DONE) if (200 == r.status) try {
                             const e = JSON.parse(r.responseText);
@@ -43267,7 +44466,7 @@ window.polytrackModConfiguration = {
             }
             getIceServers() {
                 return new Promise((e, t) => {
-                    const n = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "iceServers?version=0.6.0", i = new XMLHttpRequest;
+                    const n = "https://ptproxy.cwcinc.dev/" + C.get(this, ku, "f") + "iceServers?version=0.6.3", i = new XMLHttpRequest;
                     i.timeout = C.get(this, wu, "f"), i.overrideMimeType("text/plain"), i.onreadystatechange = () => {
                         if (i.readyState == XMLHttpRequest.DONE) if (200 == i.status) try {
                             const n = JSON.parse(i.responseText);
@@ -43327,7 +44526,7 @@ window.polytrackModConfiguration = {
                 return new Map([ [ R.A.ImperialUnitsEnabled, "false" ], [ R.A.ResetHintEnabled, "true" ], [ R.A.GhostCarEnabled, "true" ], [ R.A.DefaultCameraMode, "false" ], [ R.A.CockpitCameraToggle, "true" ], [ R.A.Checkpoints, "bottom" ], [ R.A.Timer, "bottom" ], [ R.A.Speedometer, "bottom" ], [ R.A.Language, "en-US" ], [ R.A.ShadowQuality, "2" ], [ R.A.CloudsEnabled, "true" ], [ R.A.ParticlesEnabled, "true" ], [ R.A.SkidmarksEnabled, "true" ], [ R.A.FogEnabled, "true" ], [ R.A.RenderScale, "1" ], [ R.A.ScreenPixelDensity, "true" ], [ R.A.Antialiasing, "msaa4" ], [ R.A.MasterVolume, "1" ], [ R.A.SoundEffectVolume, "1" ], [ R.A.MusicVolume, "1" ], [ R.A.CheckpointVolume, "1" ], [ R.A.GhostCarSoundsEnabled, "true" ], [ R.A.VibrationEnabled, "false" ], [ R.A.TouchSteeringSide, "true" ], [ R.A.ItalicsEnabled, "true" ], [ R.A.OrbitCameraFov, "3.5" ], [ R.A.CockpitCameraFov, "3.5" ], [ R.A.DecimalSpeedometer, "0" ], [ R.A.GhostOpacity, "1" ], [ R.A.CpOnlyNext, "false" ], [ R.A.CpTracer, "false" ], [ R.A.MotionBlur, "false" ], [ R.A.Bloom, "false" ], [ R.A.VibrantColors, "false" ], [ R.A.GrindingCounterEnabled, "true" ] ]);
             }
             defaultKeyBindings() {
-                return new Map([ [ KeyBind.VehicleAccelerate, [ "KeyW", "ArrowUp" ] ], [ KeyBind.VehicleTurnRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.VehicleBrake, [ "KeyS", "ArrowDown" ] ], [ KeyBind.VehicleTurnLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.VehicleCheckpointReset, [ "KeyR", "Enter" ] ], [ KeyBind.VehicleStartReset, [ "KeyT", "Backspace" ] ], [ KeyBind.VehicleCockpitCamera, [ "KeyC", "KeyM" ] ], [ KeyBind.ToggleUI, [ "KeyH", null ] ], [ KeyBind.Pause, [ "KeyP", "Space" ] ], [ KeyBind.EditorRotatePart, [ "KeyR", "Space" ] ], [ KeyBind.EditorHeightModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.EditorDelete, [ "Delete", "KeyX" ] ], [ KeyBind.EditorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.EditorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.EditorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.EditorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.EditorRotateViewUp, [ "KeyY", null ] ], [ KeyBind.EditorRotateViewDown, [ "KeyH", null ] ], [ KeyBind.EditorRotateViewLeft, [ "KeyQ", null ] ], [ KeyBind.EditorRotateViewRight, [ "KeyE", null ] ], [ KeyBind.EditorMoveDown, [ "KeyZ", null ] ], [ KeyBind.EditorMoveUp, [ "KeyC", null ] ], [ KeyBind.EditorTest, [ "KeyT", null ] ], [ KeyBind.EditorPick, [ "KeyG", null ] ], [ KeyBind.ToggleFpsCounter, [ "Equal", null ] ], [ KeyBind.ToggleSpectatorCamera, [ "Slash", null ] ], [ KeyBind.ToggleHitboxes, [ "KeyO", null ] ], [ KeyBind.ToggleCheckpointLabels, [ "KeyN", null ] ], [ KeyBind.SpectatorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.SpectatorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.SpectatorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.SpectatorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.SpectatorSpeedModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.PreviewStepForward, [ "Period", null ] ], [ KeyBind.PreviewStepBack, [ "Comma", null ] ], [ KeyBind.EditorClearTrail, [ "KeyL", null ] ], [ KeyBind.EditorToggleCoords, [ "KeyI", null ] ], [ KeyBind.ToggleGhosts, [ "KeyH", null ] ], [ KeyBind.ToggleInputOverlay, [ "KeyI", null ] ], [ KeyBind.ToggleLeaderboard, [ "KeyL", null ] ] ]);
+                return new Map([ [ KeyBind.VehicleAccelerate, [ "KeyW", "ArrowUp" ] ], [ KeyBind.VehicleTurnRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.VehicleBrake, [ "KeyS", "ArrowDown" ] ], [ KeyBind.VehicleTurnLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.VehicleCheckpointReset, [ "KeyR", "Enter" ] ], [ KeyBind.VehicleStartReset, [ "KeyT", "Backspace" ] ], [ KeyBind.VehicleCockpitCamera, [ "KeyC", "KeyM" ] ], [ KeyBind.ToggleUI, [ "KeyH", null ] ], [ KeyBind.Pause, [ "KeyP", "Space" ] ], [ KeyBind.EditorRotatePart, [ "KeyR", "Space" ] ], [ KeyBind.EditorHeightModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.EditorDelete, [ "Delete", "KeyX" ] ], [ KeyBind.EditorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.EditorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.EditorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.EditorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.EditorRotateViewUp, [ "KeyY", null ] ], [ KeyBind.EditorRotateViewDown, [ "KeyH", null ] ], [ KeyBind.EditorRotateViewLeft, [ "KeyQ", null ] ], [ KeyBind.EditorRotateViewRight, [ "KeyE", null ] ], [ KeyBind.EditorMoveDown, [ "KeyZ", null ] ], [ KeyBind.EditorMoveUp, [ "KeyC", null ] ], [ KeyBind.EditorTest, [ "KeyT", null ] ], [ KeyBind.EditorPick, [ "KeyG", null ] ], [ KeyBind.ToggleFpsCounter, [ "Equal", null ] ], [ KeyBind.ToggleSpectatorCamera, [ "Slash", null ] ], [ KeyBind.ToggleHitboxes, [ "KeyO", null ] ], [ KeyBind.ToggleCheckpointLabels, [ "KeyN", null ] ], [ KeyBind.SpectatorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.SpectatorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.SpectatorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.SpectatorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.SpectatorMoveUp, [ "KeyZ", null ] ], [ KeyBind.SpectatorMoveDown, [ "KeyC", null ] ], [ KeyBind.SpectatorSpeedModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.PreviewStepForward, [ "Period", null ] ], [ KeyBind.PreviewStepBack, [ "Comma", null ] ], [ KeyBind.EditorClearTrail, [ "KeyL", null ] ], [ KeyBind.EditorToggleCoords, [ "KeyI", null ] ], [ KeyBind.ToggleGhosts, [ "KeyH", null ] ], [ KeyBind.ToggleInputOverlay, [ "KeyI", null ] ], [ KeyBind.ToggleLeaderboard, [ "KeyL", null ] ] ]);
             }
             getSettings() {
                 return Array.from(C.get(this, Cu, "f"));
@@ -43489,7 +44688,26 @@ window.polytrackModConfiguration = {
                 C.get(this, Yu, "f").className = "button", C.get(this, Yu, "f").addEventListener("click", () => {
                     t.playUIClick(), C.get(this, rp, "f") ? (C.get(this, qu, "f").call(this, new yt.A(0)), 
                     this.isPaused = !1) : this.isPaused = !this.isPaused;
-                }), C.get(this, Qu, "f").appendChild(C.get(this, Yu, "f")), C.get(this, ju, "m", yp).call(this), 
+                }), C.get(this, Qu, "f").appendChild(C.get(this, Yu, "f")), C.get(this, ju, "m", yp).call(this), (() => {
+                    // MisoTweaks: replay speed (from HikisTrack)
+                    const sp = document.createElement("div"), sel = document.createElement("select");
+                    sp.className = "mt-replay-speed", sel.setAttribute("aria-label", "Replay speed"), sel.title = "Replay speed";
+                    for (const r of [ .05, .1, .25, .5, .75, 1, 1.5, 2, 3, 4 ]) {
+                        const o = document.createElement("option");
+                        o.value = String(r), o.textContent = r + "×", sel.appendChild(o);
+                    }
+                    sel.value = String(window.__mtReplayRate || 1), sel.addEventListener("change", () => {
+                        window.__mtReplayRate = Number(sel.value) || 1, sel.blur();
+                    }), sel.addEventListener("keydown", e => e.stopPropagation()), sp.appendChild(sel), C.get(this, Qu, "f").appendChild(sp);
+                    const bi = window.__misoClipBatch && window.__misoClipBatch.take();
+                    if (bi && bi.next) {
+                        const nb = document.createElement("button");
+                        nb.className = "button mt-next-batch", nb.textContent = "Next " + bi.next + " (" + (bi.index + 2) + "/" + bi.count + ")",
+                        nb.title = "Watch the next batch of clips", nb.addEventListener("click", () => {
+                            t.playUIClick(), window.__misoClipBatch.next();
+                        }), C.get(this, Qu, "f").appendChild(nb);
+                    }
+                })(), 
                 C.set(this, Zu, document.createElement("div"), "f"), C.get(this, Zu, "f").className = "bar", 
                 C.get(this, Zu, "f").addEventListener("pointerdown", e => {
                     C.set(this, op, !0, "f"), C.get(this, ju, "m", vp).call(this, e);
@@ -43897,7 +45115,7 @@ window.polytrackModConfiguration = {
                 const f = new yt.A(d.reduce((e, t) => Math.max(e, t.time.numberOfFrames + C.get(this, _f, "f")), 0));
                 C.set(this, gf, f.time, "f"), C.set(this, uf, d.map((n, r) => {
                     const s = new VisualCar(null, p, n.recording, null, o, l, a, t, i, h, null);
-                    s.notificationAudioEnabled = C.get(this, df, "f") == r, s.setCarStyle(n.carStyle);
+                    s.notificationAudioEnabled = C.get(this, df, "f") == r, s.setCarStyle(n.carStyle), window.__misoLooks && window.__misoLooks.tagCar(s, n);
                     const c = {
                         replay: new Ft,
                         checkpointTimes: [],
@@ -43989,6 +45207,7 @@ window.polytrackModConfiguration = {
                 window.removeEventListener("keyup", C.get(this, Mf, "f")), C.get(this, Ef, "f")?.dispose();
             }
             update(e) {
+                e *= window.__mtReplayRate || 1;
                 C.set(this, pf, C.get(this, vf, "f").isPaused, "f");
                 let t = 1 / 0;
                 for (const e of C.get(this, uf, "f")) t = Math.min(t, e.replay.getLastFrame().numberOfFrames);
@@ -44845,17 +46064,18 @@ window.polytrackModConfiguration = {
     }
     function update() {
         requestAnimationFrame(update);
-        if (!ui || !document.querySelector(".game-ui") || overlayHidden) {
-            if (ui) ui.style.display = "none";
+        if (!ui || !window.__misoPerf.first("game-ui") || overlayHidden) {
+            if (ui && ui.style.display !== "none") ui.style.display = "none";
             return;
         }
-        ui.style.display = "";
+        if (ui.style.display) ui.style.display = "";
         var c = typeof window.__getPlayerControls === "function" ? window.__getPlayerControls() : null;
         if (!c) return;
-        arrows["arrow-up"].className = "arrow-up" + (c.up ? " active" : "");
-        arrows["arrow-right"].className = "arrow-right" + (c.right ? " active" : "");
-        arrows["arrow-down"].className = "arrow-down" + (c.down ? " active" : "");
-        arrows["arrow-left"].className = "arrow-left" + (c.left ? " active" : "");
+        var _set = function(k, on) { var el = arrows[k], v = k + (on ? " active" : ""); if (el.className !== v) el.className = v; };
+        _set("arrow-up", c.up);
+        _set("arrow-right", c.right);
+        _set("arrow-down", c.down);
+        _set("arrow-left", c.left);
     }
     function tryInit() {
         var uiEl = document.getElementById("ui");
@@ -44998,7 +46218,7 @@ window.polytrackModConfiguration = {
     function update() {
         requestAnimationFrame(update);
         if (!cpsEl) return;
-        var inGame = !!document.querySelector(".game-ui");
+        var inGame = !!window.__misoPerf.first("game-ui");
         var isReplay = !!window.__replayInputActive;
         if (!prevInGame && inGame) clearAll();
         if (prevInGame && inGame && prevWasReplay !== isReplay) clearAll();
@@ -45102,8 +46322,8 @@ window.polytrackModConfiguration = {
     var lastFinishFrames = null;
     var playerRank = null;
     var playerFrames = null;
-    var BASE_URL = "https://ptproxy.cwcinc.dev/v6/leaderboard?version=0.6.0&onlyVerified=false";
-    var ENTRY_URL = "https://ptproxy.cwcinc.dev/v6/leaderboardUserEntry?version=0.6.0&onlyVerified=false";
+    var BASE_URL = "https://ptproxy.cwcinc.dev/v6/leaderboard?version=0.6.3&onlyVerified=false";
+    var ENTRY_URL = "https://ptproxy.cwcinc.dev/v6/leaderboardUserEntry?version=0.6.3&onlyVerified=false";
     var PROFILE_SLOT_KEY = "polytrack_v5_prod_user_slot";
     var PROFILE_KEY_PREFIX = "polytrack_v5_prod_user_";
     var _tokenHashPromise = null;
@@ -45329,14 +46549,18 @@ window.polytrackModConfiguration = {
             return;
         }
         if (wrap) wrap.classList.remove("hidden");
-        var toolbarVisible = !!document.querySelector(".game-toolbar-ui.up.visible");
+        var toolbarVisible = window.__misoPerf.anyWith("game-toolbar-ui", "up", "visible");
         if (wrap) wrap.classList.toggle("faded", toolbarVisible);
-        titleEl.textContent = totalEntries > 0 ? totalEntries.toLocaleString() + " players" : "";
-        rowsEl.innerHTML = "";
         var hasTop = topEntries.length > 0;
         var hasContext = contextEntries.length > 0;
         var youFrames = playerFrames != null ? playerFrames : finishFrames;
         var youName = getPlayerNickname();
+        // MisoTweaks Performance: the rows used to be torn down and rebuilt every frame.
+        var _key = window.__misoPerf.id(p) + "|" + window.__misoPerf.id(rowsEl) + "|" + totalEntries + "|" + window.__misoPerf.id(topEntries) + "|" + topEntries.length + "|" + window.__misoPerf.id(contextEntries) + "|" + contextEntries.length + "|" + youFrames + "|" + playerRank + "|" + youName;
+        if (_key === p.__mpKey && rowsEl.firstChild) return;
+        p.__mpKey = _key;
+        titleEl.textContent = totalEntries > 0 ? totalEntries.toLocaleString() + " players" : "";
+        rowsEl.innerHTML = "";
         if (!hasTop && totalEntries === 0) {
             if (youFrames != null) {
                 addRow(1, youName, youFrames, true);
@@ -45382,7 +46606,7 @@ window.polytrackModConfiguration = {
     }
     function update() {
         requestAnimationFrame(update);
-        if (!document.querySelector(".game-ui")) {
+        if (!window.__misoPerf.first("game-ui")) {
             if (panel && panel.parentElement) panel.parentElement.classList.add("hidden");
             currentTrackId = null;
             fetchedTop = false;
@@ -45452,8 +46676,8 @@ window.polytrackModConfiguration = {
     var MIN_PLAYERS_ENABLED_KEY = "_misoMedalsMinPlayersEnabled";
     var MIN_PLAYERS_FOR_MEDAL = 100;
     var STORAGE_KEY = "_misoMedals";
-    var ENTRY_URL = "https://ptproxy.cwcinc.dev/v6/leaderboardUserEntry?version=0.6.0&onlyVerified=false";
-    var LB_URL = "https://ptproxy.cwcinc.dev/v6/leaderboard?version=0.6.0&onlyVerified=false";
+    var ENTRY_URL = "https://ptproxy.cwcinc.dev/v6/leaderboardUserEntry?version=0.6.3&onlyVerified=false";
+    var LB_URL = "https://ptproxy.cwcinc.dev/v6/leaderboard?version=0.6.3&onlyVerified=false";
     var SUBMIT_DELAY_MS = 0;
     var TIERS = [ {
         id: "legend",
@@ -45853,8 +47077,10 @@ window.polytrackModConfiguration = {
             });
         });
     }
+    var medalRunToken = 0;
     function handleFinish(trackId) {
         if (!enabled) return;
+        var token = medalRunToken, epoch = window.__misoRaceEpoch || 0;
         setTimeout(function() {
             fetchSettledPlacement(trackId).then(function(placement) {
                 if (!placement) return;
@@ -45877,6 +47103,7 @@ window.polytrackModConfiguration = {
                     };
                     saveStore(store);
                 }
+                if (token !== medalRunToken || currentTrackId !== trackId || epoch !== (window.__misoRaceEpoch || 0)) return;
                 announceMedal(tier, placement, isNewBest);
             });
         }, SUBMIT_DELAY_MS);
@@ -45890,6 +47117,7 @@ window.polytrackModConfiguration = {
         if (trackId !== currentTrackId) {
             currentTrackId = trackId;
             wasFinished = false;
+            medalRunToken++;
         }
         var playerState = typeof window.__getPlayerState === "function" ? window.__getPlayerState() : null;
         var finished = playerState ? !!playerState.hasFinished() : false;
@@ -45899,6 +47127,7 @@ window.polytrackModConfiguration = {
                 handleFinish(trackId);
             }
         } else if (!finished) {
+            wasFinished && medalRunToken++;
             wasFinished = false;
         }
     }
