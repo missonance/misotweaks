@@ -1009,6 +1009,32 @@ window.polytrackModConfiguration = {
     // Key that opens the clips menu anywhere (main menu, races, replays, editor).
     const CLIPS_MENU_KEYBIND_STORAGE_KEY = "_clipsMenuKeyBind";
     const DEFAULT_CLIPS_MENU_KEYBIND = "KeyV";
+    let rearViewFocus = 0;
+    window.addEventListener("blur", () => { rearViewFocus++; });
+
+    function pressRearView(state, event, toggle) {
+        if (!event.repeat) {
+            state.rearViewActive = !toggle || !state.rearViewActive;
+            state.rearViewHeldKey = toggle ? null : event.code;
+            state.rearViewFocus = rearViewFocus;
+        }
+        event.preventDefault();
+    }
+
+    function releaseRearView(state, event) {
+        if (event.code === state.rearViewHeldKey) {
+            state.rearViewActive = false;
+            state.rearViewHeldKey = null;
+        }
+    }
+
+    function rearViewCar(state, car, blocked) {
+        if (state.rearViewHeldKey && state.rearViewFocus !== rearViewFocus) {
+            state.rearViewActive = false;
+            state.rearViewHeldKey = null;
+        }
+        return state.rearViewActive && !blocked && !car.hasFinished() ? car : null;
+    }
     function getClipsMenuKeyBind() {
         try {
             return localStorage.getItem(CLIPS_MENU_KEYBIND_STORAGE_KEY) || DEFAULT_CLIPS_MENU_KEYBIND;
@@ -5159,6 +5185,29 @@ window.polytrackModConfiguration = {
                 get camera() {
                     return i.get(this, M, "f");
                 }
+                updateRearView(sunDirection, car) {
+                    if (!car) return this.update(sunDirection);
+                    const camera = this.camera;
+                    const pose = this.rearViewPose ??= {
+                        position: new THREE.Vector3(),
+                        rotation: new THREE.Quaternion(),
+                        offset: new THREE.Vector3(),
+                        yaw: new THREE.Quaternion(0, 1, 0, 0)
+                    };
+                    pose.position.copy(camera.position);
+                    pose.rotation.copy(camera.quaternion);
+                    const heading = car.cameraCockpit.quaternion;
+                    camera.position.copy(car.getPosition()).add(pose.offset.set(0, 1.35, -4).applyQuaternion(heading));
+                    camera.quaternion.copy(heading).multiply(pose.yaw);
+                    camera.updateMatrixWorld(true);
+                    try {
+                        this.update(sunDirection);
+                    } finally {
+                        camera.position.copy(pose.position);
+                        camera.quaternion.copy(pose.rotation);
+                        camera.updateMatrixWorld(true);
+                    }
+                }
                 get canvas() {
                     return i.get(this, w, "f");
                 }
@@ -7143,7 +7192,7 @@ window.polytrackModConfiguration = {
                 e[e.CockpitCameraFov = 26] = "CockpitCameraFov", e[e.DecimalSpeedometer = 27] = "DecimalSpeedometer", 
                 e[e.GhostOpacity = 28] = "GhostOpacity", e[e.CpOnlyNext = 29] = "CpOnlyNext", e[e.CpTracer = 30] = "CpTracer", 
                 e[e.MotionBlur = 31] = "MotionBlur", e[e.Bloom = 32] = "Bloom", e[e.VibrantColors = 33] = "VibrantColors", 
-                e[e.GrindingCounterEnabled = 34] = "GrindingCounterEnabled";
+                e[e.GrindingCounterEnabled = 34] = "GrindingCounterEnabled", e[e.RearViewToggle = 35] = "RearViewToggle";
             }(i || (i = {}));
             const r = i;
         },
@@ -18920,7 +18969,7 @@ window.polytrackModConfiguration = {
                 e[e.SpectatorSpeedModifier = 30] = "SpectatorSpeedModifier", e[e.PreviewStepForward = 31] = "PreviewStepForward", 
                 e[e.PreviewStepBack = 32] = "PreviewStepBack", e[e.EditorClearTrail = 33] = "EditorClearTrail", 
                 e[e.EditorToggleCoords = 34] = "EditorToggleCoords", e[e.ToggleGhosts = 35] = "ToggleGhosts", 
-                e[e.ToggleInputOverlay = 36] = "ToggleInputOverlay", e[e.ToggleLeaderboard = 37] = "ToggleLeaderboard", e[e.SpectatorMoveUp = 42] = "SpectatorMoveUp", e[e.SpectatorMoveDown = 43] = "SpectatorMoveDown";
+                e[e.ToggleInputOverlay = 36] = "ToggleInputOverlay", e[e.ToggleLeaderboard = 37] = "ToggleLeaderboard", e[e.SpectatorMoveUp = 42] = "SpectatorMoveUp", e[e.SpectatorMoveDown = 43] = "SpectatorMoveDown", e[e.VehicleRearView = 44] = "VehicleRearView";
             }(i || (i = {}));
             const r = i;
         },
@@ -19154,12 +19203,16 @@ window.polytrackModConfiguration = {
                     }
                     const _mtLive = window.GhostDelta ? window.GhostDelta.timerText(e) : null;
                     if (null != i.get(this, P, "f")) {
+                        i.get(this, P, "f").style.letterSpacing = null != _mtLive ? "3px" : "";
                         const e = null != _mtLive ? _mtLive.text : N.formatTimeString(n, !0);
                         if (e != i.get(this, U, "f")) {
                             i.get(this, P, "f").innerHTML = "";
                             for (let t = 0; t < e.length; ++t) {
                                 const r = document.createElement("span");
-                                0 == t && Number.isFinite(n) && (r.className = "sign"), r.textContent = e[t], i.get(this, P, "f").appendChild(r);
+                                0 == t && Number.isFinite(n) && (r.className = "sign");
+                                if (t === e.length - 2 && e.endsWith(" ms")) r.style.marginInlineEnd = ".14em";
+                                r.textContent = e[t];
+                                i.get(this, P, "f").appendChild(r);
                             }
                             i.set(this, U, e, "f");
                         }
@@ -31959,7 +32012,9 @@ window.polytrackModConfiguration = {
                     if (!P.ip()) {
                         if (!C.get(this, Ba, "f").isEnabled && !C.get(this, _r, "m", Ha).call(this)) if (C.get(this, Gr, "f").checkKeyBinding(e, KeyBind.VehicleCheckpointReset)) e.repeat || null != C.get(this, ca, "f") || C.get(this, Pa, "f") || C.get(this, wa, "f").hasStarted() && (C.get(this, _r, "m", ja).call(this) ? C.get(this, ya, "f").reset = !0 : (C.get(this, _r, "m", Qa).call(this), 
                         C.get(this, ya, "f").reset = !1)), e.preventDefault(); else if (C.get(this, Gr, "f").checkKeyBinding(e, KeyBind.VehicleStartReset)) e.repeat || null != C.get(this, ca, "f") || C.get(this, Pa, "f") || C.get(this, wa, "f").hasStarted() && C.get(this, _r, "m", Qa).call(this), 
-                        e.preventDefault(); else if (C.get(this, Gr, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera)) e.repeat || C.get(this, _r, "m", Ka).call(this), 
+                        e.preventDefault(); else if (d.checkKeyBinding(e, KeyBind.VehicleRearView)) {
+                            if (!C.get(this, wa, "f").hasFinished()) pressRearView(this, e, d.getSettingBoolean(R.A.RearViewToggle));
+                        } else if (C.get(this, Gr, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera)) e.repeat || C.get(this, _r, "m", Ka).call(this), 
                         e.preventDefault(); else if (d.checkKeyBinding(e, KeyBind.ToggleUI)) null != C.get(this, ca, "f") || C.get(this, Pa, "f") || (C.set(this, $r, !C.get(this, $r, "f"), "f"), 
                         C.get(this, ea, "f").isVisible = C.get(this, $r, "f")), e.preventDefault(); else if (d.checkKeyBinding(e, KeyBind.ToggleGhosts)) {
                             C._ghostsHidden = !C._ghostsHidden;
@@ -31992,6 +32047,7 @@ window.polytrackModConfiguration = {
                         }
                     }
                 }, "f")), window.addEventListener("keyup", C.set(this, Da, e => {
+                    releaseRearView(this, e);
                     C.get(this, Gr, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera) && C.get(this, _r, "m", qa).call(this);
                 }, "f")), "official" == v) if ("Winter 1" == m.name) {
                     let e = !1, t = null, n = null;
@@ -32208,7 +32264,8 @@ window.polytrackModConfiguration = {
                 C.get(this, ma, "f").setResetCheckpointAvailable(C.get(this, _r, "m", ja).call(this)), 
                 C.get(this, Ga, "f")?.update(), C.get(this, Ir, "f").update(C.get(this, Pr, "f")), 
                 C.get(this, Lr, "f").update(n, C.get(this, zr, "f").camera, C.get(this, Pr, "f").sunDirection), 
-                C.get(this, Nr, "f").update(e, !1, C.get(this, zr, "f")), C.get(this, zr, "f").update(C.get(this, Pr, "f").sunDirection);
+                C.get(this, Nr, "f").update(e, !1, C.get(this, zr, "f")), C.get(this, zr, "f").updateRearView(C.get(this, Pr, "f").sunDirection,
+                    rearViewCar(this, C.get(this, wa, "f"), C.get(this, Ba, "f").isEnabled || C.get(this, _r, "m", Ha).call(this)));
             }
         };
         var ns = i(9507), is = i(6830), rs = {};
@@ -38912,7 +38969,10 @@ window.polytrackModConfiguration = {
             }, {
                 title: gs.getFromLanguage(C.get(this, Cs, "f"), "Toggle"),
                 value: "true"
-            } ], R.A.CockpitCameraToggle), C.get(this, ms, "m", FovSlider).call(this, "Cockpit cam FOV", R.A.OrbitCameraFov), 
+            } ], R.A.CockpitCameraToggle), C.get(this, ms, "m", Gs).call(this, "Backwards camera mode", [
+                {title: "Hold", value: "false"},
+                {title: "Toggle", value: "true"}
+            ], R.A.RearViewToggle), C.get(this, ms, "m", FovSlider).call(this, "Cockpit cam FOV", R.A.OrbitCameraFov), 
             C.get(this, ms, "m", FovSlider).call(this, "Normal cam FOV", R.A.CockpitCameraFov), 
             C.get(this, ms, "m", Gs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Checkpoints"), [ {
                 title: gs.getFromLanguage(C.get(this, Cs, "f"), "Off"),
@@ -39154,6 +39214,7 @@ window.polytrackModConfiguration = {
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Checkpoint reset"), KeyBind.VehicleCheckpointReset), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Start reset"), KeyBind.VehicleStartReset), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Cockpit camera"), KeyBind.VehicleCockpitCamera), 
+            C.get(this, ms, "m", Os).call(this, "Backwards camera", KeyBind.VehicleRearView),
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Toggle ghosts"), KeyBind.ToggleGhosts), 
             C.get(this, ms, "m", Bs).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Editor")), 
             C.get(this, ms, "m", Os).call(this, gs.getFromLanguage(C.get(this, Cs, "f"), "Rotate part"), KeyBind.EditorRotatePart), 
@@ -39349,7 +39410,6 @@ window.polytrackModConfiguration = {
             })();
             window.__misoClipStore && window.__misoClipStore.installSettings(C.get(this, ks, "f"));
             if (window.__misoStopwatch) C.get(this, ms, "m", Ds).call(this, "Green timer"), window.__misoStopwatch.installSettings(C.get(this, ks, "f"));
-            if (window.__misoLooks) C.get(this, ms, "m", Ds).call(this, "Name paint and hat"), window.__misoLooks.installSettings(C.get(this, ks, "f"));
             C.get(this, ms, "m", Ds).call(this, "Medals");
             (() => {
                 const _container = C.get(this, ks, "f");
@@ -39859,8 +39919,8 @@ window.polytrackModConfiguration = {
                             C.set(this, vo, Math.ceil(a / i), "f"), C.get(this, Xs, "m", Eo).call(this), C.get(this, oo, "f").textContent = C.get(this, Zs, "f").get("{0} players", [ Mo(a) ]), 
                             C.get(this, oo, "f").classList.add("fade-in");
                             for (let e = 0; e < s.length; e++) {
-                                const {id: t, nickname: i, countryCode: a, time: o, carStyle: l, verifiedState: c, isSelf: h, submittedAt: _sa} = s[e], d = r + e + 1;
-                                C.get(this, Xs, "m", ko).call(this, d, i, a, o, l, c, h, t, n, _sa);
+                                const {id: t, nickname: i, countryCode: a, time: o, carStyle: l, verifiedState: c, isSelf: h, submittedAt: _sa, userId} = s[e], d = r + e + 1;
+                                C.get(this, Xs, "m", ko).call(this, d, i, a, o, l, c, h, t, n, _sa, userId);
                             }
                             C.get(this, $s, "f").determinismState == Js.Ok && (null != o ? (C.set(this, yo, Math.floor((o.position - 1) / i), "f"), 
                             C.get(this, ho, "f").disabled = !1, t && null != C.get(this, bo, "f") && C.get(this, Xs, "m", xo).call(this, "instant"), 
@@ -39884,7 +39944,7 @@ window.polytrackModConfiguration = {
                     });
                 }
             }, 500);
-        }, ko = function(e, t, n, i, r, a, s, o, l, submittedAt) {
+        }, ko = function(e, t, n, i, r, a, s, o, l, submittedAt, userId) {
             const c = document.createElement("button");
             c.className = "button main", s && (C.set(this, bo, c, "f"), c.classList.add("self")), 
             c.addEventListener("click", () => {
@@ -39924,7 +39984,7 @@ window.polytrackModConfiguration = {
                 e.title = w.name, y.appendChild(e);
             }
             const x = document.createElement("span");
-            if (x.className = "name", x.textContent = t, window.__misoLooks && window.__misoLooks.paint(x, { nickname: t, frames: i.numberOfFrames, isSelf: s }), y.appendChild(x), s) {
+            if (x.className = "name", x.textContent = t, window.__misoLooks && window.__misoLooks.paint(x, { nickname: t, frames: i.numberOfFrames, isSelf: s, leaderboard: true, userId }), y.appendChild(x), s) {
                 const e = document.createElement("span");
                 e.className = "self", e.textContent = "(" + C.get(this, Zs, "f").get("You") + ")", 
                 y.appendChild(e);
@@ -41371,7 +41431,7 @@ window.polytrackModConfiguration = {
             t.href = "https://kodub.com", t.target = "_blank", t.textContent = "https://kodub.com", 
             C.get(this, Mc, "f").appendChild(t);
             const n = document.createElement("a");
-            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 8.0.0, polytrack 0.6.3", 
+            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 8.1.0, polytrack 0.6.3", 
             C.get(this, Mc, "f").appendChild(n);
         }, qc = function() {
             C.get(this, zc, "f")?.classList.add("hidden"), C.get(this, Nc, "f").classList.add("hidden");
@@ -44208,6 +44268,7 @@ window.polytrackModConfiguration = {
                                 o.push({
                                     id: t.id,
                                     nickname: t.nickname,
+                                    userId: t.userId,
                                     countryCode: i,
                                     time: new yt.A(t.frames),
                                     date: "string" == typeof t.time ? new Date(t.time) : null,
@@ -44523,10 +44584,10 @@ window.polytrackModConfiguration = {
                 null != n && C.get(this, Mu, "m", Pu).call(this, n);
             }
             defaultSettings() {
-                return new Map([ [ R.A.ImperialUnitsEnabled, "false" ], [ R.A.ResetHintEnabled, "true" ], [ R.A.GhostCarEnabled, "true" ], [ R.A.DefaultCameraMode, "false" ], [ R.A.CockpitCameraToggle, "true" ], [ R.A.Checkpoints, "bottom" ], [ R.A.Timer, "bottom" ], [ R.A.Speedometer, "bottom" ], [ R.A.Language, "en-US" ], [ R.A.ShadowQuality, "2" ], [ R.A.CloudsEnabled, "true" ], [ R.A.ParticlesEnabled, "true" ], [ R.A.SkidmarksEnabled, "true" ], [ R.A.FogEnabled, "true" ], [ R.A.RenderScale, "1" ], [ R.A.ScreenPixelDensity, "true" ], [ R.A.Antialiasing, "msaa4" ], [ R.A.MasterVolume, "1" ], [ R.A.SoundEffectVolume, "1" ], [ R.A.MusicVolume, "1" ], [ R.A.CheckpointVolume, "1" ], [ R.A.GhostCarSoundsEnabled, "true" ], [ R.A.VibrationEnabled, "false" ], [ R.A.TouchSteeringSide, "true" ], [ R.A.ItalicsEnabled, "true" ], [ R.A.OrbitCameraFov, "3.5" ], [ R.A.CockpitCameraFov, "3.5" ], [ R.A.DecimalSpeedometer, "0" ], [ R.A.GhostOpacity, "1" ], [ R.A.CpOnlyNext, "false" ], [ R.A.CpTracer, "false" ], [ R.A.MotionBlur, "false" ], [ R.A.Bloom, "false" ], [ R.A.VibrantColors, "false" ], [ R.A.GrindingCounterEnabled, "true" ] ]);
+                return new Map([ [ R.A.ImperialUnitsEnabled, "false" ], [ R.A.ResetHintEnabled, "true" ], [ R.A.GhostCarEnabled, "true" ], [ R.A.DefaultCameraMode, "false" ], [ R.A.CockpitCameraToggle, "true" ], [ R.A.RearViewToggle, "false" ], [ R.A.Checkpoints, "bottom" ], [ R.A.Timer, "bottom" ], [ R.A.Speedometer, "bottom" ], [ R.A.Language, "en-US" ], [ R.A.ShadowQuality, "2" ], [ R.A.CloudsEnabled, "true" ], [ R.A.ParticlesEnabled, "true" ], [ R.A.SkidmarksEnabled, "true" ], [ R.A.FogEnabled, "true" ], [ R.A.RenderScale, "1" ], [ R.A.ScreenPixelDensity, "true" ], [ R.A.Antialiasing, "msaa4" ], [ R.A.MasterVolume, "1" ], [ R.A.SoundEffectVolume, "1" ], [ R.A.MusicVolume, "1" ], [ R.A.CheckpointVolume, "1" ], [ R.A.GhostCarSoundsEnabled, "true" ], [ R.A.VibrationEnabled, "false" ], [ R.A.TouchSteeringSide, "true" ], [ R.A.ItalicsEnabled, "true" ], [ R.A.OrbitCameraFov, "3.5" ], [ R.A.CockpitCameraFov, "3.5" ], [ R.A.DecimalSpeedometer, "0" ], [ R.A.GhostOpacity, "1" ], [ R.A.CpOnlyNext, "false" ], [ R.A.CpTracer, "false" ], [ R.A.MotionBlur, "false" ], [ R.A.Bloom, "false" ], [ R.A.VibrantColors, "false" ], [ R.A.GrindingCounterEnabled, "true" ] ]);
             }
             defaultKeyBindings() {
-                return new Map([ [ KeyBind.VehicleAccelerate, [ "KeyW", "ArrowUp" ] ], [ KeyBind.VehicleTurnRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.VehicleBrake, [ "KeyS", "ArrowDown" ] ], [ KeyBind.VehicleTurnLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.VehicleCheckpointReset, [ "KeyR", "Enter" ] ], [ KeyBind.VehicleStartReset, [ "KeyT", "Backspace" ] ], [ KeyBind.VehicleCockpitCamera, [ "KeyC", "KeyM" ] ], [ KeyBind.ToggleUI, [ "KeyH", null ] ], [ KeyBind.Pause, [ "KeyP", "Space" ] ], [ KeyBind.EditorRotatePart, [ "KeyR", "Space" ] ], [ KeyBind.EditorHeightModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.EditorDelete, [ "Delete", "KeyX" ] ], [ KeyBind.EditorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.EditorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.EditorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.EditorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.EditorRotateViewUp, [ "KeyY", null ] ], [ KeyBind.EditorRotateViewDown, [ "KeyH", null ] ], [ KeyBind.EditorRotateViewLeft, [ "KeyQ", null ] ], [ KeyBind.EditorRotateViewRight, [ "KeyE", null ] ], [ KeyBind.EditorMoveDown, [ "KeyZ", null ] ], [ KeyBind.EditorMoveUp, [ "KeyC", null ] ], [ KeyBind.EditorTest, [ "KeyT", null ] ], [ KeyBind.EditorPick, [ "KeyG", null ] ], [ KeyBind.ToggleFpsCounter, [ "Equal", null ] ], [ KeyBind.ToggleSpectatorCamera, [ "Slash", null ] ], [ KeyBind.ToggleHitboxes, [ "KeyO", null ] ], [ KeyBind.ToggleCheckpointLabels, [ "KeyN", null ] ], [ KeyBind.SpectatorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.SpectatorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.SpectatorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.SpectatorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.SpectatorMoveUp, [ "KeyZ", null ] ], [ KeyBind.SpectatorMoveDown, [ "KeyC", null ] ], [ KeyBind.SpectatorSpeedModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.PreviewStepForward, [ "Period", null ] ], [ KeyBind.PreviewStepBack, [ "Comma", null ] ], [ KeyBind.EditorClearTrail, [ "KeyL", null ] ], [ KeyBind.EditorToggleCoords, [ "KeyI", null ] ], [ KeyBind.ToggleGhosts, [ "KeyH", null ] ], [ KeyBind.ToggleInputOverlay, [ "KeyI", null ] ], [ KeyBind.ToggleLeaderboard, [ "KeyL", null ] ] ]);
+                return new Map([ [ KeyBind.VehicleAccelerate, [ "KeyW", "ArrowUp" ] ], [ KeyBind.VehicleTurnRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.VehicleBrake, [ "KeyS", "ArrowDown" ] ], [ KeyBind.VehicleTurnLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.VehicleCheckpointReset, [ "KeyR", "Enter" ] ], [ KeyBind.VehicleStartReset, [ "KeyT", "Backspace" ] ], [ KeyBind.VehicleCockpitCamera, [ "KeyC", "KeyM" ] ], [ KeyBind.VehicleRearView, [ "KeyB", null ] ], [ KeyBind.ToggleUI, [ "KeyH", null ] ], [ KeyBind.Pause, [ "KeyP", "Space" ] ], [ KeyBind.EditorRotatePart, [ "KeyR", "Space" ] ], [ KeyBind.EditorHeightModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.EditorDelete, [ "Delete", "KeyX" ] ], [ KeyBind.EditorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.EditorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.EditorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.EditorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.EditorRotateViewUp, [ "KeyY", null ] ], [ KeyBind.EditorRotateViewDown, [ "KeyH", null ] ], [ KeyBind.EditorRotateViewLeft, [ "KeyQ", null ] ], [ KeyBind.EditorRotateViewRight, [ "KeyE", null ] ], [ KeyBind.EditorMoveDown, [ "KeyZ", null ] ], [ KeyBind.EditorMoveUp, [ "KeyC", null ] ], [ KeyBind.EditorTest, [ "KeyT", null ] ], [ KeyBind.EditorPick, [ "KeyG", null ] ], [ KeyBind.ToggleFpsCounter, [ "Equal", null ] ], [ KeyBind.ToggleSpectatorCamera, [ "Slash", null ] ], [ KeyBind.ToggleHitboxes, [ "KeyO", null ] ], [ KeyBind.ToggleCheckpointLabels, [ "KeyN", null ] ], [ KeyBind.SpectatorMoveForwards, [ "KeyW", "ArrowUp" ] ], [ KeyBind.SpectatorMoveRight, [ "KeyD", "ArrowRight" ] ], [ KeyBind.SpectatorMoveBackwards, [ "KeyS", "ArrowDown" ] ], [ KeyBind.SpectatorMoveLeft, [ "KeyA", "ArrowLeft" ] ], [ KeyBind.SpectatorMoveUp, [ "KeyZ", null ] ], [ KeyBind.SpectatorMoveDown, [ "KeyC", null ] ], [ KeyBind.SpectatorSpeedModifier, [ "ShiftLeft", "ShiftRight" ] ], [ KeyBind.PreviewStepForward, [ "Period", null ] ], [ KeyBind.PreviewStepBack, [ "Comma", null ] ], [ KeyBind.EditorClearTrail, [ "KeyL", null ] ], [ KeyBind.EditorToggleCoords, [ "KeyI", null ] ], [ KeyBind.ToggleGhosts, [ "KeyH", null ] ], [ KeyBind.ToggleInputOverlay, [ "KeyI", null ] ], [ KeyBind.ToggleLeaderboard, [ "KeyL", null ] ] ]);
             }
             getSettings() {
                 return Array.from(C.get(this, Cu, "f"));
@@ -45171,7 +45232,9 @@ window.polytrackModConfiguration = {
                 C.get(this, Sf, "f").setOverridePosition(!1), C.get(this, Sf, "f").setBottomOffset(52), 
                 window.addEventListener("keydown", C.set(this, Tf, e => {
                     if (!C.get(this, mf, "f").isEnabled) if (h.checkKeyBinding(e, KeyBind.VehicleCheckpointReset) || h.checkKeyBinding(e, KeyBind.VehicleStartReset)) e.repeat || C.set(this, ff, 0, "f"), 
-                    e.preventDefault(); else if (C.get(this, cf, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera)) {
+                    e.preventDefault(); else if (h.checkKeyBinding(e, KeyBind.VehicleRearView)) {
+                        if (!C.get(this, uf, "f")[C.get(this, df, "f")].car.hasFinished()) pressRearView(this, e, h.getSettingBoolean(R.A.RearViewToggle));
+                    } else if (C.get(this, cf, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera)) {
                         if (!e.repeat) {
                             const e = C.get(this, uf, "f")[C.get(this, df, "f")].car;
                             e.hasFinished() || (C.get(this, cf, "f").getSettingBoolean(R.A.CockpitCameraToggle) ? C.get(this, sf, "f").camera == e.cameraOrbit ? C.get(this, sf, "f").setCamera(e.cameraCockpit) : C.get(this, sf, "f").setCamera(e.cameraOrbit) : C.get(this, cf, "f").getSettingBoolean(R.A.DefaultCameraMode) ? C.get(this, sf, "f").setCamera(e.cameraOrbit) : C.get(this, sf, "f").setCamera(e.cameraCockpit));
@@ -45190,6 +45253,7 @@ window.polytrackModConfiguration = {
                     "Space" == e.code && (C.set(this, pf, !C.get(this, pf, "f"), "f"), C.get(this, vf, "f").isPaused = C.get(this, pf, "f"), 
                     e.preventDefault());
                 }, "f")), window.addEventListener("keyup", C.set(this, Mf, e => {
+                    releaseRearView(this, e);
                     if (!C.get(this, mf, "f").isEnabled && C.get(this, cf, "f").checkKeyBinding(e, KeyBind.VehicleCockpitCamera)) {
                         const e = C.get(this, uf, "f")[C.get(this, df, "f")].car;
                         e.hasFinished() || C.get(this, cf, "f").getSettingBoolean(R.A.CockpitCameraToggle) || (C.get(this, cf, "f").getSettingBoolean(R.A.DefaultCameraMode) ? C.get(this, sf, "f").setCamera(e.cameraCockpit) : C.get(this, sf, "f").setCamera(e.cameraOrbit));
@@ -45239,7 +45303,8 @@ window.polytrackModConfiguration = {
                 C.get(this, Ef, "f")?.updateCar(C.get(this, uf, "f")[C.get(this, df, "f")].car), 
                 C.get(this, kf, "f")?.update(r), C.get(this, mf, "f").update(e), C.get(this, rf, "f").update(C.get(this, $p, "f")), 
                 C.get(this, af, "f").update(i, C.get(this, sf, "f").camera, C.get(this, $p, "f").sunDirection), 
-                C.get(this, of, "f").update(e, !1, C.get(this, sf, "f")), C.get(this, sf, "f").update(C.get(this, $p, "f").sunDirection);
+                C.get(this, of, "f").update(e, !1, C.get(this, sf, "f")), C.get(this, sf, "f").updateRearView(C.get(this, $p, "f").sunDirection,
+                    rearViewCar(this, C.get(this, uf, "f")[C.get(this, df, "f")].car, C.get(this, mf, "f").isEnabled));
             }
         };
         var Pf, If;

@@ -249,12 +249,22 @@
 .gd-hud .gd-fill{position:absolute;left:50%;top:0;width:50%;height:100%;transform-origin:0 50%;transform:scaleX(0);background:#5f5;will-change:transform;}
 .gd-hud .gd-fill.gd-bad{background:#f55;}
 .gd-hud .gd-tick{position:absolute;left:calc(50% - 1px);top:-3px;width:2px;height:calc(100% + 6px);background:#fff;}
-.gd-hud .gd-label{width:100%;text-align:center;white-space:nowrap;font-size:var(--gd-fs);line-height:1.15;color:#fff;text-shadow:1px 1px 1px #000,-1px 1px 1px #000,-1px -1px 1px #000,1px -1px 1px #000;contain:layout paint;height:calc(var(--gd-fs)*1.15);}
+.gd-hud .gd-label{width:100%;text-align:center;white-space:nowrap;font-size:var(--gd-fs);line-height:1.15;letter-spacing:1px;color:#fff;text-shadow:1px 1px 1px #000,-1px 1px 1px #000,-1px -1px 1px #000,1px -1px 1px #000;contain:layout paint;height:calc(var(--gd-fs)*1.15);}
 .gd-hud .gd-time .gd-label{margin-top:5px;}
 .gd-hud .gd-speed .gd-label{margin-bottom:4px;}
 .gd-hud .gd-good{color:#5f5;} .gd-hud .gd-badtext{color:#f55;}
 .gd-hud .gd-off{display:none;}
-.gd-preview{position:relative;margin:4px 10px 14px;height:var(--gd-ph,170px);overflow:hidden;background:linear-gradient(180deg,#5a7fa8 0%,#8db3d6 48%,#6b6f73 52%,#3d4145 100%);clip-path:polygon(10px 0,100% 0,calc(100% - 10px) 100%,0 100%);}
+.gd-preview{position:relative;margin:4px 10px 14px;height:clamp(150px,32vh,340px);overflow:hidden;background:linear-gradient(180deg,#5a7fa8 0%,#8db3d6 48%,#6b6f73 52%,#3d4145 100%);clip-path:polygon(10px 0,100% 0,calc(100% - 10px) 100%,0 100%);}
+.gd-placement{position:fixed;inset:0;z-index:10000;width:100%;height:100%;max-width:none;max-height:none;box-sizing:border-box;border:0;margin:0;padding:0;background:linear-gradient(#5a7fa8 0%,#8db3d6 49.8%,#6b6f73 50%,#3d4145 100%);color:white;}
+.gd-placement-toolbar{position:absolute;z-index:7;top:max(10px,env(safe-area-inset-top));right:max(10px,env(safe-area-inset-right));display:flex;gap:6px;}
+.gd-placement-controls{position:absolute;z-index:6;right:max(10px,env(safe-area-inset-right));top:60px;width:min(440px,calc(100% - 20px));max-height:calc(100% - 70px);overflow:auto;background:var(--surface-color,#28346a);}
+.gd-placement-controls .setting{padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;}
+.gd-placement-controls .setting p{margin:0;}
+.gd-placement-controls .button-wrapper{display:flex;flex-wrap:wrap;gap:4px;}
+.gd-placement-controls .button{margin:0;}
+.gd-placement-controls .gd-setting-range input[type=range]{width:clamp(74px,30vw,110px);}
+.gd-placement-controls .gd-setting-range input[type=number]{width:64px;}
+.gd-placement-guide{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);opacity:.8;}
 .gd-preview > .gd-caption{position:absolute;left:18px;top:6px;font-size:16px;color:#fff;opacity:.75;text-shadow:1px 1px 1px #000;}
 .gd-setting-range{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;}
 .gd-setting-range input[type=range]{width:220px;margin:0 4px;}
@@ -468,11 +478,15 @@
     if (cls) n.className = cls;
     return n;
   }
-  let previewHud = null;
+  let previewHud = null, placementHud = null;
   function changed() {
     save();
     if (hud) hud.applyStyle(true);
-    if (previewHud) previewHud.applyStyle(false);
+    if (previewHud) previewHud.applyStyle(true);
+    if (placementHud) {
+      placementHud.applyStyle(true);
+      placementHud.render(S.barRange * .5, S.speedRange * .5);
+    }
     previewFit && previewFit();
   }
   function choiceRow(container, label, key, options) {
@@ -504,6 +518,7 @@
     slider.type = "range";
     num.type = "number";
     for (const i of [slider, num]) {
+      i.setAttribute("aria-label", label);
       i.min = String(min);
       i.max = String(max);
       i.step = String(step);
@@ -537,23 +552,24 @@
     box.append(el("div", "Preview (example values)", "gd-caption"));
     container.append(box);
     previewHud = new Hud(box);
-    previewHud.applyStyle(false);
-    previewFit = () => {
+    previewHud.applyStyle(true);
+    const fit = () => {
       if (!box.isConnected) return;
-      const avail = box.clientWidth - 40;
-      const scale = avail > 0 && S.barWidth > avail ? avail / S.barWidth : 1;
-      previewHud.root.style.transform = scale < 1 ? "scale(" + scale.toFixed(3) + ")" : "";
-      const stack = S.barHeight + S.speedHeight + 2.4 * S.textSize + 40;
-      box.style.setProperty("--gd-ph", Math.max(150, Math.round(stack * scale + 60)) + "px");
-      // Centre the whole stack in the box rather than the time bar alone.
-      const above = S.speed !== "off" ? S.speedHeight + 1.2 * S.textSize + 10 : 0,
-        below = S.bar && S.barNumber ? 1.2 * S.textSize + 5 : 0;
-      previewHud.root.style.top = "calc(50% + " + Math.round(((above - below) / 2) * scale + 10) + "px)";
+      const scale = Math.min(1, box.clientWidth / window.innerWidth, box.clientHeight / window.innerHeight);
+      previewHud.root.style.transform = "scale(" + scale + ")";
+      previewHud.root.style.top = "calc(50% + " + (S.barOffset * scale) + "px)";
     };
-    previewFit();
+    previewFit = fit;
+    const observer = new ResizeObserver(fit);
+    observer.observe(box);
+    window.addEventListener("resize", fit);
+    fit();
     const start = performance.now();
     const loop = (now) => {
       if (!box.isConnected) {
+        observer.disconnect();
+        window.removeEventListener("resize", fit);
+        if (previewFit === fit) previewFit = null;
         if (previewHud && previewHud.root.parentNode === box) previewHud = null;
         return;
       }
@@ -568,10 +584,54 @@
     requestAnimationFrame(loop);
   }
 
+  function openPlacementPreview(trigger, rows) {
+    const dialog = el("dialog", null, "gd-placement");
+    dialog.setAttribute("aria-label", "Ghost Delta placement preview");
+    const controls = el("div", null, "gd-placement-controls");
+    const toolbar = el("div", null, "gd-placement-toolbar");
+    const toggle = el("button", "Hide controls", "button");
+    const close = el("button", "Done", "button");
+    toggle.type = close.type = "button";
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.addEventListener("click", () => {
+      controls.hidden = !controls.hidden;
+      toggle.setAttribute("aria-expanded", String(!controls.hidden));
+      toggle.textContent = controls.hidden ? "Show controls" : "Hide controls";
+    });
+    controls.append(...rows);
+    toolbar.append(toggle, close);
+    dialog.append(el("div", "+", "gd-placement-guide"), controls, toolbar);
+    document.body.append(dialog);
+    placementHud = new Hud(dialog);
+    placementHud.applyStyle(true);
+    placementHud.render(S.barRange * .5, S.speedRange * .5);
+    close.addEventListener("click", () => dialog.close());
+    for (const type of ["keydown", "keyup"]) dialog.addEventListener(type, (event) => event.stopPropagation());
+    dialog.addEventListener("close", () => {
+      trigger.after(...rows);
+      placementHud = null;
+      dialog.remove();
+      trigger.focus();
+    }, { once: true });
+    dialog.showModal();
+  }
+
   function installSettings(container) {
     if (!container) return;
     injectCss();
     container.append(el("h2", "Ghost Delta"));
+    previewRow(container);
+    const fullPreview = el("button", "Full-screen placement preview", "button");
+    fullPreview.type = "button";
+    container.append(fullPreview);
+    const controls = document.createDocumentFragment();
+    installPreviewControls(controls);
+    const rows = [...controls.children];
+    container.append(controls);
+    fullPreview.addEventListener("click", () => openPlacementPreview(fullPreview, rows));
+  }
+
+  function installPreviewControls(container) {
     choiceRow(container, "Timer difference", "timerMode", [
       ["Until ghost finishes", "finish"],
       ["Live vs ghost", "live"],
@@ -581,7 +641,6 @@
       ["+0.123", "seconds"],
       ["+00:00.123", "time"],
     ]);
-    previewRow(container);
     choiceRow(container, "Delta bar crosshair", "bar", [
       ["Off", false],
       ["On", true],

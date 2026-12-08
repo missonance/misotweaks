@@ -1101,6 +1101,13 @@
                     icon: "images/exhaust.svg",
                     panel: i.get(this, an, "f")
                 }];
+                if (window.__misoLooks) {
+                    this.looksPanel = document.createElement("div");
+                    this.looksPanel.className = "panel looks-panel hidden";
+                    i.get(this, Jt, "f").appendChild(this.looksPanel);
+                    this.looksEditor = window.__misoLooks.mountEditor(this.looksPanel);
+                    f.push({title: "Name & hat", panel: this.looksPanel});
+                }
                 let p = f[0];
                 const u = [];
                 for (const n of f) {
@@ -1111,30 +1118,35 @@
                         t.playUIClick();
                         for (const t of u)
                             t.classList.remove("selected");
+                        this.looksPanel?.classList.add("hidden"),
                         h.classList.add("hidden"),
                         i.get(this, nn, "f").classList.add("hidden"),
                         i.get(this, sn, "f").classList.add("hidden"),
                         i.get(this, an, "f").classList.add("hidden"),
                         e.classList.add("selected"),
                         n.panel.classList.remove("hidden"),
+                        n.panel === this.looksPanel && (this.looksEditor.open(), c(new THREE.Vector3(0,2,6))),
                         p != n && (n.panel == h ? c(new THREE.Vector3(0,2,6)) : n.panel == i.get(this, nn, "f") ? (i.get(this, Yt, "m", un).call(this),
                         c(new THREE.Vector3(0,2,6))) : n.panel == i.get(this, sn, "f") ? (i.get(this, Yt, "m", mn).call(this),
                         c(new THREE.Vector3(-.5155052947032,.74948865866975,3.8370986018837385))) : n.panel == i.get(this, an, "f") && (i.get(this, Yt, "m", vn).call(this),
                         c(new THREE.Vector3(2.874291197536667,.9837316369014955,-.7283975369068978)))),
                         p = n
                     }
-                    )),
-                    0 == u.length && e.classList.add("selected"),
-                    e.appendChild(document.createTextNode(" "));
-                    const o = document.createElement("img");
-                    o.className = "button-icon",
-                    o.src = n.icon,
-                    e.appendChild(o),
+                    ));
+                    if (!u.length) e.classList.add("selected");
+                    if (n.icon) {
+                        e.appendChild(document.createTextNode(" "));
+                        const icon = document.createElement("img");
+                        icon.className = "button-icon";
+                        icon.src = n.icon;
+                        e.appendChild(icon);
+                    }
                     r.appendChild(e),
                     u.push(e)
                 }
             }
             dispose() {
+                this.looksEditor?.dispose();
                 i.get(this, hn, "f").cancel(),
                 i.get(this, Zt, "f").removeChild(i.get(this, Jt, "f"));
                 for (const t of i.get(this, cn, "f"))
@@ -1662,6 +1674,7 @@
                 ie.set(this, void 0),
                 se.set(this, !1),
                 oe.set(this, !1),
+                window.__misoLooks?.tagCar(t, {isSelf: true}),
                 i.set(this, Sn, t, "f"),
                 i.set(this, Tn, n, "f"),
                 i.set(this, Pn, o, "f"),
@@ -1826,6 +1839,7 @@
                 }
                 i.get(this, Pn, "f").scene.remove(i.get(this, Xn, "f")),
                 window.removeEventListener("keydown", i.get(this, Rn, "f")),
+                window.__misoLooks?.untag(i.get(this, Sn, "f")),
                 i.get(this, $n, "f").dispose(),
                 i.get(this, Dn, "f").removeChild(i.get(this, _n, "f")),
                 i.get(this, Yn, "f").dispose(),
@@ -1833,7 +1847,8 @@
             }
             update(t) {
                 null != i.get(this, Qn, "f") && (i.get(this, Xn, "f").position.lerp(i.get(this, Qn, "f"), Math.min(1, 10 * t)),
-                i.get(this, Yn, "f").update())
+                i.get(this, Yn, "f").update()),
+                window.__misoLooks?.update(i.get(this, Sn, "f"), t)
             }
             get camera() {
                 return i.get(this, Xn, "f")

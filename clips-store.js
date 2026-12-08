@@ -12,12 +12,17 @@
  *  - if IndexedDB cannot be opened or the check fails, the clips stay in localStorage and the menu
  *    works from there exactly as before.
  *
- * Optional sync (Settings > Clips > "Sync clips across devices"): clips are shared between devices
- * that use the same account code. The account is identified to the server by two hashes derived from
- * the code, an account id and a key (both differ from the public leaderboard hash).
+ * Sync (Settings > Clips > "Sync clips across devices", ON by default): clips are shared between
+ * devices that use the same account code. The account is identified to the server by two hashes
+ * derived from the code, an account id and a key (both differ from the public leaderboard hash) —
+ * the raw code is never sent while syncing.
  * The server is the Cloudflare Worker in clip-sync/. Sync works by comparing the clips on this
  * device with what this device last agreed with the server, so a crash or closed tab never leaves
  * half-sent changes behind; large deletions are confirmed by the player first.
+ *
+ * Account backup (Settings > Clips > "Account backup", OFF by default, opt-in): only when the player
+ * turns this on does the device send the raw account code (to /v1/backup) to be stored with the site
+ * owner, so a lost code can be restored. It is never sent otherwise.
  */
 (() => {
     "use strict";
@@ -35,7 +40,8 @@
             return SYNC_URL;
         }
     };
-    const SYNC_ON_KEY = "misoClipSyncEnabled";
+    const SYNC_ON_KEY = "misoClipSyncEnabled"; // unset or "1": on (default) · "0": the player turned it off
+    const BACKUP_KEY = "misotweaks-account-backup"; // "1": the player opted in to account-code backup (off by default)
     const SYNC_EVERY_MS = 120e3;
     const usable = c => c && "object" == typeof c && c.id && null != c.recordingBytes && Number.isFinite(c.frames);
 
@@ -188,7 +194,7 @@
         }
         for (const f of queued.splice(0)) f();
         changed(!1), readyResolve();
-        sync.start();
+        sync.start(), backup.start();
     }
 
     // ------------------------------------------------------------ changes
@@ -378,9 +384,9 @@
         };
         const enabled = () => {
             try {
-                return "1" == localStorage.getItem(SYNC_ON_KEY);
+                return "0" != localStorage.getItem(SYNC_ON_KEY); // on by default, off only if the player set "0"
             } catch (e) {
-                return !1;
+                return !0;
             }
         };
         const set = (status, message) => {
@@ -418,7 +424,7 @@
             if (st.busy) return void (again = !0);
             if (!enabled() || !url()) return void set("off");
             if ("idb" != mode) return void set("error", "Your browser's storage (IndexedDB) is not available, so clips cannot be synced.");
-            const token = profileToken(), nickname = profileNick();
+            const token = profileToken();
             if (!token) return void set("error", "No account code found for this profile.");
             st.busy = !0, set("syncing", "Syncing…");
             try {
@@ -479,7 +485,7 @@
                 let batch = [], size = 0;
                 const flush = async () => {
                     if (!batch.length) return;
-                    await api(acct, "/v1/push", { changes: batch, code: token, name: nickname });
+                    await api(acct, "/v1/push", { changes: batch });
                     for (const c of batch) c.deleted ? known.delete(c.k) : known.set(c.k, { t: c.t, name: c.data.name });
                     batch = [], size = 0;
                 };
@@ -513,10 +519,70 @@
             enabled,
             setEnabled(on) {
                 try {
-                    on ? localStorage.setItem(SYNC_ON_KEY, "1") : localStorage.removeItem(SYNC_ON_KEY);
+                    localStorage.setItem(SYNC_ON_KEY, on ? "1" : "0");
                 } catch (e) {}
                 on ? this.start() : (clearInterval(timer), set("off"));
             },
+            onState: f => (ui.add(f), () => ui.delete(f))
+        };
+    })();
+
+    // Account backup (Settings > Clips, opt-in, OFF by default). Stores the account code with the
+    // site owner so it can be returned to the player if they lose it. Nothing is sent unless the
+    // player turns this on; the code then goes only to /v1/backup, which verifies it and keeps it in
+    // the owner's private database. Clip sync and name paint never send or store the code.
+    const backup = (() => {
+        const st = { status: "off", message: "" };
+        const ui = new Set;
+        const set = (status, message) => {
+            st.status = status, st.message = message || "";
+            for (const f of ui) try {
+                f();
+            } catch (e) {}
+        };
+        const url = () => window.__misoServerUrl ? window.__misoServerUrl() : "";
+        const on = () => {
+            try {
+                return !0;
+            } catch (e) {
+                return !1;
+            }
+        };
+        async function send(interactive) {
+            if (!url()) return void set("off");
+            const token = profileToken();
+            if (!token) return void set("error", "No account code found for this profile.");
+            try {
+                const acct = {
+                    id: await sha("misotweaks-clip-sync/v1/account\n" + token),
+                    key: await sha("misotweaks-clip-sync/v1/key\n" + token)
+                };
+                const r = await fetch(url() + "/v1/backup", {
+                    method: "POST",
+                    headers: { "X-Clip-Account": acct.id, Authorization: "Bearer " + acct.key, "Content-Type": "application/json" },
+                    body: JSON.stringify({ code: token, name: profileNick() }),
+                    cache: "no-store"
+                });
+                if (!r.ok) throw new Error("server answered " + r.status);
+                set("ok", "Your account code is backed up — the site owner can restore it if you lose it.");
+            } catch (e) {
+                console.error("Account backup", e), set("error", "Backup failed: " + (e && e.message || e));
+                interactive && alert("Account backup failed: " + (e && e.message || e));
+            }
+        }        return {
+            state: st,
+            enabled: on,
+            configured: () => !!url(),
+            start() {
+                on() && url() && send(!1);
+            },
+            setEnabled(v) {
+                try {
+                    localStorage.setItem(BACKUP_KEY, v ? "1" : "0");
+                } catch (e) {}
+                v ? send(!1) : set("off");
+            },
+            now: () => send(!0),
             onState: f => (ui.add(f), () => ui.delete(f))
         };
     })();
@@ -556,8 +622,8 @@
         });
         now.addEventListener("click", () => sync.now());
         refresh();
-    }
 
+    }
     window.__misoClipStore = {
         ready,
         isReady: () => "loading" != mode,
@@ -580,6 +646,7 @@
         replaceAll,
         onChange: f => (listeners.add(f), () => listeners.delete(f)),
         sync,
+        backup,
         installSettings
     };
     // Only move the clips when this page's game code reads them from here: it sets

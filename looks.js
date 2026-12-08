@@ -6,7 +6,7 @@
  *
  * Your own look always shows for you. Other MisoTweaks players see it once the site's server is
  * set up (the clip sync Worker, /v1/looks); players on other sites never see it.
- * Settings > "Name paint and hat" opens the editor.
+ * Edit your name and hat in the garage.
  */
 (() => {
     "use strict";
@@ -226,15 +226,27 @@
     const painted = []; // {ref, who, at}
     function applyPaint(el, who) {
         const text = el.__mtText, look = resolve(who), cols = look && look.n ? letterColours(look.n, text) : null;
-        const key = cols ? cols.join() : "";
+        const hat = who.leaderboard && HATS.find(([id]) => id === look?.h?.id);
+        const key = JSON.stringify([cols, hat?.[0], hat ? look.h.c : null]);
         if (key === (el.__mtKey || "")) return;
         el.__mtKey = key;
-        if (!cols) return void (el.textContent = text);
-        const chars = [ ...text ];
-        el.replaceChildren(...chars.map((ch, i) => {
-            const s = document.createElement("span");
-            return s.textContent = ch, s.style.color = cols[i], s;
+        el.textContent = text;
+        if (cols) el.replaceChildren(...[...text].map((ch, i) => {
+            const letter = document.createElement("span");
+            letter.textContent = ch;
+            letter.style.color = cols[i];
+            return letter;
         }));
+        if (hat) {
+            const badge = document.createElement("span");
+            const symbols = ["🎩", "🧢", "🐱", "😇", "🥳", "👑", "🤠", "🛡️", "🚁", "🚧", "🧑‍🍳", "🧙"];
+            badge.textContent = symbols[HATS.indexOf(hat)];
+            badge.title = hat[1];
+            badge.setAttribute("role", "img");
+            badge.setAttribute("aria-label", hat[1]);
+            badge.style.cssText = "display:inline-block;margin-inline-start:.35em;font-family:system-ui;border-bottom:2px solid #" + look.h.c;
+            el.appendChild(badge);
+        }
     }
     function paint(el, who) {
         if (!el) return;
@@ -459,7 +471,7 @@
     function update(car, dt) {
         const st = cars.get(car);
         if (!st || !st.hat && !st.pole) return;
-        const parts = car.__mtParts(), cockpit = parts.render.camera === car.cameraCockpit;
+        const parts = car.__mtParts(), cockpit = !!parts.render && parts.render.camera === car.cameraCockpit;
         st.hat && (st.hat.visible = !cockpit), st.pole && (st.pole.visible = !cockpit);
         dt = Math.min(Math.max(+dt || 0, 0), .05);
         const now = performance.now() / 1e3;
@@ -499,15 +511,10 @@
     // ------------------------------------------------------------------ editor
     const PALETTE = [ "ffffff", "ff3b3b", "ff7a1a", "ffd34d", "6fd16f", "2fd1c5", "3aa0ff", "5b3fc9", "c86bff", "ff5fb4", "8a5a2b", "232323" ];
     const css = `
-#mt-looks { position: fixed; inset: 0; z-index: 9999; display: none; align-items: center; justify-content: center;
-  background: rgba(0, 0, 0, 0.7); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); pointer-events: auto;
-  color: var(--text-color, #fff); font-style: italic; }
-#mt-looks.open { display: flex; }
-#mt-looks .panel { width: min(860px, 96vw); max-height: 92vh; display: flex; flex-direction: column; overflow: hidden;
-  background: var(--surface-secondary-color, #212b58); clip-path: polygon(0 0, 100% 0, calc(100% - 12px) 100%, 0 100%); }
-#mt-looks .head { display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; background: var(--surface-color, #28346a); }
-#mt-looks .head span { font-size: 30px; }
-#mt-looks .body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; padding: 16px 20px; overflow-y: auto; }
+.customization-panel-ui > .looks-panel { position:absolute; left: max(8px, var(--safe-area-left, 0px)); bottom: 64px; width: min(calc(100% - 16px), 520px); pointer-events:auto; }
+#mt-looks { box-sizing: border-box; padding: 10px; max-height: min(42vh, 360px); overflow: auto;
+  background: var(--surface-secondary-color, #212b58); color: var(--text-color, #fff); }
+#mt-looks .body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 @media (max-width: 700px) { #mt-looks .body { grid-template-columns: minmax(0, 1fr); } }
 #mt-looks h3 { margin: 4px 0 8px; font-size: 15px; font-weight: normal; letter-spacing: .5px; text-transform: uppercase; opacity: .55; }
 #mt-looks .name { font-size: 38px; padding: 10px 14px; background: var(--surface-tertiary-color, #192042); white-space: nowrap;
@@ -525,9 +532,9 @@
 #mt-looks input[type=color] { width: 44px; height: 34px; padding: 0; border: 0; background: none; cursor: pointer; }
 #mt-looks .hats { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px; }
 #mt-looks .hats button.b { font-size: 16px; text-align: center; }
-#mt-looks canvas.preview { width: 100%; max-width: 100%; aspect-ratio: 16 / 10; display: block; background: var(--surface-tertiary-color, #192042); }
 #mt-looks .hint { font-size: 14px; opacity: .65; margin: 4px 0; }
 #mt-looks .foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 20px; background: var(--surface-color, #28346a); }
+#mt-looks .foot .btns { display: flex; align-items: center; gap: 10px; }
 #mt-looks .status { font-size: 15px; opacity: .8; }
 `;
     let editor = null, statusEl = null;
@@ -536,31 +543,33 @@
         const url = serverUrl(), share = flag(SHARE_KEY, !0);
         statusEl.textContent = !url ? "Only you see your look: this site has no MisoTweaks server set up yet." : !share ? "Sharing is off: only you see your look." : "saving" == pushState ? "Saving…" : "error" == pushState ? "Couldn't reach the server. Trying again in a minute." : "Other MisoTweaks players see your look.";
     }
-    function openEditor() {
-        editor || (editor = makeEditor()), editor.open();
+    let editorStyle;
+    function mountEditor(host) {
+        if (!editorStyle) {
+            editorStyle = document.createElement("style");
+            editorStyle.textContent = css;
+            document.head.appendChild(editorStyle);
+        }
+        editor = makeEditor(host);
+        return editor;
     }
-    function makeEditor() {
-        const style = document.createElement("style");
-        style.textContent = css, document.head.appendChild(style);
+    function makeEditor(host) {
         const el = (t, c, txt) => {
             const e = document.createElement(t);
             return c && (e.className = c), null != txt && (e.textContent = txt), e;
         };
-        const root = el("div"), panel = el("div", "panel");
+        const root = el("div");
         root.id = "mt-looks";
-        const head = el("div", "head"), close = el("button", "b", "Close");
-        head.append(el("span", null, "Name paint and hat"), close);
         const body = el("div", "body"), left = el("div"), right = el("div");
         body.append(left, right);
         const foot = el("div", "foot");
         statusEl = el("span", "status");
-        const shareB = el("button", "b");
-        foot.append(statusEl, shareB);
-        panel.append(head, body, foot), root.appendChild(panel), document.body.appendChild(root);
-        for (const t of [ "keydown", "keyup" ]) root.addEventListener(t, e => {
-            e.stopPropagation(), "keydown" == t && "Escape" == e.code && (e.preventDefault(), hide());
-        });
-        root.addEventListener("click", e => e.target === root && hide()), close.addEventListener("click", () => hide());
+        const shareB = el("button", "b"), othersB = el("button", "b"), btns = el("div", "btns");
+        btns.append(othersB, shareB);
+        foot.append(statusEl, btns);
+        root.append(body, foot);
+        host.appendChild(root);
+        for (const type of ["keydown", "keyup"]) root.addEventListener(type, (event) => event.stopPropagation());
 
         // State being edited (saved on every change).
         let look = null, sel = 0, painting = !1;
@@ -610,9 +619,9 @@
         }
 
         // --- hat
-        const preview = el("canvas", "preview"), hats = el("div", "hats"), hatRow = el("div", "row"), poleRow = el("div", "row"), hatPick = el("input"), polePick = el("input");
+        const hats = el("div", "hats"), hatRow = el("div", "row"), poleRow = el("div", "row"), hatPick = el("input"), polePick = el("input");
         hatPick.type = polePick.type = "color";
-        right.append(el("h3", null, "Hat"), preview, hats, hatRow, el("h3", null, "Wobbly pole"), poleRow);
+        right.append(el("h3", null, "Hat"), hats, hatRow, el("h3", null, "Wobbly pole"), poleRow);
         hatPick.addEventListener("input", () => {
             cur().h && (cur().h.c = hatPick.value.slice(1), commit());
         }), polePick.addEventListener("input", () => {
@@ -635,6 +644,9 @@
         poleRow.append(poleOff, poleOn, el("span", null, "Ball colour"), polePick);
         shareB.addEventListener("click", () => {
             setFlag(SHARE_KEY, !flag(SHARE_KEY, !0)), draw(), schedulePush(0);
+        });
+        othersB.addEventListener("click", () => {
+            setFlag(OTHERS_KEY, !flag(OTHERS_KEY, !0)), draw(), refreshAll();
         });
 
         const myName = () => profile()?.nickname || "Player";
@@ -678,76 +690,27 @@
             hatRow.style.display = l?.h ? "" : "none", l?.h && (hatPick.value = "#" + l.h.c, sizeLabel.textContent = l.h.s + "%");
             poleOff.classList.toggle("on", !l?.t), poleOn.classList.toggle("on", !!l?.t), polePick.style.display = l?.t ? "" : "none", l?.t && (polePick.value = "#" + l.t.c);
             shareB.textContent = flag(SHARE_KEY, !0) ? "Sharing: On" : "Sharing: Off", shareB.title = "Show your look to other MisoTweaks players. Saving sends your account code to the server once to check the look is yours.";
+            othersB.textContent = flag(OTHERS_KEY, !0) ? "Others: On" : "Others: Off", othersB.title = "Show other MisoTweaks players' name paints and hats.";
             updateStatus();
         }
 
-        // --- 3D preview: the car of the current profile, turning.
-        let pv = null, raf = 0, open = !1, last = 0, angle = .6;
-        function previewInit() {
-            const k = kit();
-            if (!k || pv) return;
-            try {
-                const { THREE, VisualCar, RenderManager } = k;
-                // The game's renderer resizes itself to the window when the camera is a perspective
-                // one, so this uses an orthographic camera (like the car thumbnails) and sizes the
-                // canvas before the renderer reads it.
-                const w = preview.clientWidth || 400, h = preview.clientHeight || 250;
-                preview.width = Math.round(w), preview.height = Math.round(h);
-                const a = w / h, rm = new RenderManager(preview, null, !1), cam = new THREE.OrthographicCamera(-a, a, 1, -1, .1, 1e4);
-                cam.zoom = .62, cam.updateProjectionMatrix();
-                rm.scene.add(cam), rm.setCamera(cam);
-                const car = new VisualCar(null, { position: new THREE.Vector3, quaternion: new THREE.Quaternion }, null, null, rm, null, null, null, null, null, null);
-                pv = { rm, cam, car, style: null };
-                tagCar(car, { isSelf: !0, preview: !0 });
-            } catch (e) {
-                console.warn("Look preview unavailable", e), pv = !1;
-            }
-        }
-        function frame(t) {
-            if (!open) return;
-            raf = requestAnimationFrame(frame);
-            if (!pv) return;
-            const dt = last ? Math.min(.05, (t - last) / 1e3) : 0;
-            last = t, angle += dt * .45;
-            const p = profile(), CS = kit().VisualCar.__mtCarStyle;
-            if (p && p.carStyle !== pv.style && CS) {
-                pv.style = p.carStyle;
-                const s = CS.deserializeSafe ? CS.deserializeSafe(p.carStyle) : null;
-                s && pv.car.setCarStyle(s);
-            }
-            pv.cam.position.set(Math.sin(angle) * 50, 20, Math.cos(angle) * 50), pv.cam.lookAt(0, .75, 0);
-            pv.car.update(dt), pv.rm.update(new (kit().SunDirection));
-        }
-        function hide() {
-            open = !1, cancelAnimationFrame(raf), root.classList.remove("open");
-        }
         return {
             open() {
-                look = myLook(), sel = 0, root.classList.add("open"), draw(), previewInit(), open = !0, last = 0, cancelAnimationFrame(raf), raf = requestAnimationFrame(frame), schedulePush(0);
+                look = myLook();
+                sel = 0;
+                draw();
             },
             render() {
-                open && draw();
+                if (root.isConnected && !host.classList.contains("hidden")) draw();
             },
-            hide
+            dispose() {
+                editor = null;
+                statusEl = null;
+            }
         };
     }
 
-    // ------------------------------------------------------------------ settings rows
-    function installSettings(container) {
-        if (!container) return;
-        const row = text => {
-            const r = document.createElement("div"), p = document.createElement("p"), w = document.createElement("div");
-            return r.className = "setting", p.textContent = text, w.className = "button-wrapper", r.append(p, w), container.appendChild(r), w;
-        };
-        const w1 = row("Your name paint and hat"), b = document.createElement("button");
-        b.className = "button", b.textContent = "Customize…", b.addEventListener("click", openEditor), w1.appendChild(b);
-        const w2 = row("Other players' name paints and hats"), off = document.createElement("button"), on = document.createElement("button");
-        off.className = on.className = "button", off.textContent = "Hide", on.textContent = "Show", w2.append(off, on);
-        const sync = () => (off.classList.toggle("selected", !flag(OTHERS_KEY, !0)), on.classList.toggle("selected", flag(OTHERS_KEY, !0)));
-        off.addEventListener("click", () => (setFlag(OTHERS_KEY, !1), sync(), refreshAll())), on.addEventListener("click", () => (setFlag(OTHERS_KEY, !0), sync(), refreshAll())), sync();
-    }
-
-    window.__misoLooks = { seen, paint, drawName, tagCar, untag, update, installSettings, open: openEditor, mine: myLook, setMine: saveMyLook, resolve, sha256hex, letterColours,
+    window.__misoLooks = { seen, paint, drawName, tagCar, untag, update, mountEditor, mine: myLook, setMine: saveMyLook, resolve, sha256hex, letterColours,
         // For testing: the cars that have a look attached.
         debugCars: () => [ ...cars.values() ].map(st => ({ who: st.who, hat: st.hat?.userData.id ?? null, pole: !!st.pole, tilt: st.phys ? [ +st.phys.ax.toFixed(3), +st.phys.az.toFixed(3) ] : null })) };
     // A nickname change (or a look saved on another device of the same account) is sent again.
