@@ -249,6 +249,7 @@
             const tx = db.transaction("clips", "readwrite"), r = tx.objectStore("clips").add(clip);
             await done(tx), rec.key = r.result;
         });
+        sync.localChanged(!0); // a newly recorded clip uploads to the cloud right away
         return !0;
     }
     function addMany(clips) {
@@ -382,13 +383,7 @@
                 return SYNC_URL;
             }
         };
-        const enabled = () => {
-            try {
-                return "0" != localStorage.getItem(SYNC_ON_KEY); // on by default, off only if the player set "0"
-            } catch (e) {
-                return !0;
-            }
-        };
+        const enabled = () => !0; // clip sync is always on (no setting to turn it off)
         const set = (status, message) => {
             st.status = status, st.message = message || "";
             for (const f of ui) try {
@@ -510,8 +505,10 @@
                 if (!enabled() || !url()) return void set("off");
                 timer = setInterval(() => document.hidden || run(!1), SYNC_EVERY_MS), run(!1);
             },
-            localChanged() {
-                enabled() && url() && "idb" == mode && (clearTimeout(soon), soon = setTimeout(() => run(!1), 5e3));
+            localChanged(immediate) {
+                if (!url() || "idb" != mode) return;
+                clearTimeout(soon);
+                immediate ? (soon = null, run(!1)) : soon = setTimeout(() => run(!1), 5e3);
             },
             now: () => run(!0),
             state: st,
@@ -596,33 +593,26 @@
         const row = document.createElement("div");
         row.className = "setting";
         const label = document.createElement("p");
-        label.textContent = "Sync clips across devices";
+        label.textContent = "Clip sync (always on)";
         const wrap = document.createElement("div");
         wrap.className = "button-wrapper";
-        const off = document.createElement("button"), on = document.createElement("button"), now = document.createElement("button");
-        off.className = on.className = now.className = "button", off.textContent = "Off", on.textContent = "On", now.textContent = "Sync now";
-        wrap.append(off, on, now), row.append(label, wrap), container.appendChild(row);
+        // Clip sync is always on, so there is no off/on choice here — only a live status line and a
+        // button to sync right away. Clips also upload the moment they are recorded and are pulled
+        // whenever the clips menu is opened.
+        const now = document.createElement("button");
+        now.className = "button", now.textContent = "Sync now";
+        wrap.append(now), row.append(label, wrap), container.appendChild(row);
         const info = document.createElement("p");
         info.className = "misc-clip-sync-info", info.style.cssText = "margin:0 20px 10px;font-size:18px;opacity:.75;white-space:pre-wrap", container.appendChild(info);
         const refresh = () => {
             if (!info.isConnected) return void stop();
-            const conf = sync.configured(), en = conf && sync.enabled();
-            off.classList.toggle("selected", !en), on.classList.toggle("selected", en);
-            on.disabled = now.disabled = !conf, now.style.display = en ? "" : "none";
-            info.textContent = conf ? en ? sync.state.message || "On" : "Shares your clips with every device that uses the same account code and has this turned on." : "Clip sync is not set up on this site yet.";
+            const conf = sync.configured();
+            now.disabled = !conf;
+            info.textContent = conf ? (sync.state.message || "Your clips sync automatically across every device signed in with this profile's account code.") : "Clip sync is not set up on this site yet.";
         };
         const stop = sync.onState(refresh);
-        off.addEventListener("click", () => {
-            sync.setEnabled(!1), refresh();
-        });
-        on.addEventListener("click", () => {
-            if (sync.enabled()) return;
-            if (!confirm("Turn on clip sync?\n\nYour clips are uploaded to the MisoTweaks clip server and shared with every device that uses this profile's account code and has clip sync turned on. Renames and deletions are shared too.")) return;
-            sync.setEnabled(!0), refresh();
-        });
         now.addEventListener("click", () => sync.now());
         refresh();
-
     }
     window.__misoClipStore = {
         ready,

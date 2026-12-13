@@ -1722,6 +1722,7 @@ window.polytrackModConfiguration = {
         if (_clipsMenu) return true;
         injectClipCSS();
         _injectClipsMenuCSS();
+        try { const _s = window.__misoClipStore; _s && _s.sync && _s.sync.localChanged(true); } catch (e) {}
         const onClose = opts.onClose || null;
         const fromNativeButton = !!opts.native;
         const backdrop = document.createElement("div");
@@ -14404,9 +14405,9 @@ window.polytrackModConfiguration = {
                 computeBoundingSphere() {
                     const e = this.geometry, t = this.count;
                     null === this.boundingSphere && (this.boundingSphere = new Sphere), null === e.boundingSphere && e.computeBoundingSphere(), 
-                    this.boundingSphere.makeEmpty();
-                    for (let n = 0; n < t; n++) this.getMatrixAt(n, Ra), Na.copy(e.boundingSphere).applyMatrix4(Ra), 
-                    this.boundingSphere.union(Na);
+                    La.makeEmpty();
+                    for (let n = 0; n < t; n++) { this.getMatrixAt(n, Ra), Na.copy(e.boundingSphere).applyMatrix4(Ra); const c = Na.center, r = Na.radius; c.x - r < La.min.x && (La.min.x = c.x - r), c.x + r > La.max.x && (La.max.x = c.x + r), c.y - r < La.min.y && (La.min.y = c.y - r), c.y + r > La.max.y && (La.max.y = c.y + r), c.z - r < La.min.z && (La.min.z = c.z - r), c.z + r > La.max.z && (La.max.z = c.z + r); }
+                    La.isEmpty() ? this.boundingSphere.makeEmpty() : La.getBoundingSphere(this.boundingSphere);
                 }
                 copy(e, t) {
                     return super.copy(e, t), this.instanceMatrix.copy(e.instanceMatrix), null !== e.morphTexture && (this.morphTexture = e.morphTexture.clone()), 
