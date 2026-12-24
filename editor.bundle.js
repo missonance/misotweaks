@@ -2146,7 +2146,7 @@
         rebuildPreviewMesh = function() {
             for (const t of get(this, editor_previewMeshes, "f"))
                 if (get(this, editor_previewGroup, "f").remove(t),
-                t.geometry.dispose(),
+                (t.userData && t.userData.__mtSharedGeo) || t.geometry.dispose(),
                 Array.isArray(t.material))
                     for (const e of t.material)
                         e.dispose();
@@ -2207,6 +2207,7 @@
                     t.translate(0, Track.A.partSize / 2, 0),
                     e = new THREE.Mesh(t,get(this, editor_ghostMaterial, "f"))
                 } else if (e = t.trackPartData.colors.get(TrackPartColorId.Summer)?.clone(),
+                e && (e.userData.__mtSharedGeo = !0),
                 null == e)
                     throw new Error("Track part mesh has not loaded yet");
                 e.material = get(this, editor_ghostMaterial, "f"),
