@@ -530,6 +530,9 @@
 #mt-looks .sw.on { border: 3px solid #fff; }
 #mt-looks .sw.small { width: 24px; height: 24px; }
 #mt-looks input[type=color] { width: 44px; height: 34px; padding: 0; border: 0; background: none; cursor: pointer; }
+#mt-looks input.hex { box-sizing: border-box; width: 104px; height: 34px; padding: 0 8px; border: 1px solid rgba(255,255,255,.35);
+  background: var(--surface-tertiary-color, #192042); color: var(--text-color, #fff); font: 16px monospace; }
+#mt-looks input.hex:focus { outline: 2px solid var(--text-color, #fff); outline-offset: 1px; }
 #mt-looks .hats { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 6px; }
 #mt-looks .hats button.b { font-size: 16px; text-align: center; }
 #mt-looks .hint { font-size: 14px; opacity: .65; margin: 4px 0; }
@@ -577,12 +580,29 @@
         const commit = () => (saveMyLook(look), draw());
 
         // --- name
-        const nameBox = el("div", "name"), modes = el("div", "row"), swatches = el("div", "row"), presets = el("div", "row"), picker = el("input");
+        const nameBox = el("div", "name"), modes = el("div", "row"), swatches = el("div", "row"), presets = el("div", "row"), picker = el("input"), hexInput = el("input", "hex");
         picker.type = "color";
+        hexInput.type = "text", hexInput.maxLength = 7, hexInput.placeholder = "#RRGGBB", hexInput.setAttribute("aria-label", "Name colour hex code");
         left.append(el("h3", null, "Name"), nameBox, modes, swatches, presets, el("div", "hint", "Fade blends the colours across your name. Paint: pick a colour, then click or drag over letters."));
         picker.addEventListener("input", () => {
             const n = cur().n;
             n && n.c[sel] && (n.c[sel] = picker.value.slice(1), commit());
+        });
+        hexInput.addEventListener("change", () => {
+            const value = hexInput.value.trim().replace(/^#/, "");
+            if (!/^[0-9a-f]{6}$/i.test(value)) {
+                hexInput.value = "#" + (cur().n?.c[sel] || "ffffff");
+                return;
+            }
+            const n = cur().n || (cur().n = { m: "solid", c: [] });
+            n.c.length ? n.c[sel] = value.toLowerCase() : (n.c = [ value.toLowerCase() ], sel = 0);
+            commit();
+        });
+        hexInput.addEventListener("keydown", event => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                hexInput.blur();
+            }
         });
         for (const c of PALETTE) {
             const b = el("button", "sw small");
@@ -682,7 +702,7 @@
                         }), swatches.appendChild(rem);
                     }
                 }
-                swatches.appendChild(picker), picker.value = "#" + (n.c[sel] || "ffffff");
+                swatches.append(picker, hexInput), picker.value = "#" + (n.c[sel] || "ffffff"), hexInput.value = picker.value;
             }
             presets.style.display = n ? "" : "none";
             // hat

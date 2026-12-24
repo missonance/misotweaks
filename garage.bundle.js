@@ -1106,7 +1106,7 @@
                     this.looksPanel.className = "panel looks-panel hidden";
                     i.get(this, Jt, "f").appendChild(this.looksPanel);
                     this.looksEditor = window.__misoLooks.mountEditor(this.looksPanel);
-                    f.push({title: "Name & hat", panel: this.looksPanel});
+                    f.push({title: "Name & hat", icon: "images/helmet.svg", panel: this.looksPanel});
                 }
                 let p = f[0];
                 const u = [];
