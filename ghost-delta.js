@@ -265,7 +265,6 @@
 .gd-placement-controls .gd-setting-range input[type=range]{width:clamp(74px,30vw,110px);}
 .gd-placement-controls .gd-setting-range input[type=number]{width:64px;}
 .gd-placement-guide{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);opacity:.8;}
-.gd-placement-scene{position:absolute;inset:0;z-index:0;width:100%;height:100%;pointer-events:none;}
 .gd-preview > .gd-caption{position:absolute;left:18px;top:6px;font-size:16px;color:#fff;opacity:.75;text-shadow:1px 1px 1px #000;}
 .gd-setting-range{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;}
 .gd-setting-range input[type=range]{width:220px;margin:0 4px;}
@@ -585,53 +584,6 @@
     requestAnimationFrame(loop);
   }
 
-  // The full-screen placement preview puts the delta HUD over the player's own car on the
-  // Summer 1 start line, so its size and position read the way they will in a real race. The
-  // scene (its own tiny WebGL view from the car kit) is built once and reused; its sky clears
-  // transparent, so the dialog's own sky-to-ground gradient shows through above the horizon.
-  let startScene = null;
-  function startLineScene() {
-    if (startScene !== null) return startScene || null;
-    const kit = window.__misoCarKit;
-    if (!kit || !kit.THREE || !kit.VisualCar || !kit.RenderManager || !kit.SunDirection) return startScene = null;
-    try {
-      const { THREE, VisualCar, RenderManager, SunDirection } = kit;
-      const canvas = el("canvas", null, "gd-placement-scene");
-      const rm = new RenderManager(canvas, null, false);
-      const scene = rm.scene;
-      const srgb = (hex) => { const c = new THREE.Color(hex); return c.convertSRGBToLinear ? c.convertSRGBToLinear() : c; };
-      const plane = (w, h, color, y) => {
-        const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshStandardMaterial({ color: srgb(color), roughness: 1, metalness: 0 }));
-        m.rotation.x = -Math.PI / 2; m.position.y = y; m.receiveShadow = true; return m;
-      };
-      scene.add(plane(400, 400, 0x4f8a3c, 0));            // grass
-      const road = plane(8, 120, 0x7d8184, 0.02); road.position.z = 40; scene.add(road);
-      scene.add(plane(8, 1.2, 0xffffff, 0.04));           // start line
-      const car = new VisualCar(null, { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() }, null, null, rm, null, null, null, null, null, null);
-      car.update(0);
-      const cam = new THREE.PerspectiveCamera(55, 16 / 9, 0.1, 5000);
-      cam.position.set(0, 3.4, -8.5); cam.lookAt(0, 2.2, 22);
-      scene.add(cam); rm.setCamera(cam);
-      const sun = new SunDirection();
-      startScene = {
-        canvas,
-        refresh() {
-          try {
-            const slot = JSON.parse(localStorage.getItem("polytrack_v5_prod_user_slot") ?? "0");
-            const user = JSON.parse(localStorage.getItem("polytrack_v5_prod_user_" + slot) || "null");
-            const cls = window.__clipCarStyleClass;
-            if (user && cls) { const style = cls.deserializeSafe(user.carStyle); if (style) car.setCarStyle(style); }
-          } catch (e) {}
-          car.update(0);
-          const a = (window.innerWidth || 16) / (window.innerHeight || 9);
-          if (a && Math.abs(cam.aspect - a) > 1e-3) { cam.aspect = a; cam.updateProjectionMatrix(); }
-          rm.update(sun);
-        },
-      };
-      return startScene;
-    } catch (e) { return startScene = null; }
-  }
-
   function openPlacementPreview(trigger, rows) {
     const dialog = el("dialog", null, "gd-placement");
     dialog.setAttribute("aria-label", "Ghost Delta placement preview");
@@ -648,32 +600,20 @@
     });
     controls.append(...rows);
     toolbar.append(toggle, close);
-    const scene = startLineScene();
-    if (scene) dialog.append(scene.canvas);
     dialog.append(el("div", "+", "gd-placement-guide"), controls, toolbar);
     document.body.append(dialog);
     placementHud = new Hud(dialog);
     placementHud.applyStyle(true);
     placementHud.render(S.barRange * .5, S.speedRange * .5);
-    const onResize = scene ? () => scene.refresh() : null;
     close.addEventListener("click", () => dialog.close());
     for (const type of ["keydown", "keyup"]) dialog.addEventListener(type, (event) => event.stopPropagation());
     dialog.addEventListener("close", () => {
-      if (scene) { if (onResize) window.removeEventListener("resize", onResize); scene.canvas.remove(); }
       trigger.after(...rows);
       placementHud = null;
       dialog.remove();
       trigger.focus();
     }, { once: true });
     dialog.showModal();
-    if (scene) {
-      // The render manager sizes its buffer to the canvas asynchronously; refresh a few times
-      // as the modal lays out so the first visible frame is already at the right resolution.
-      scene.refresh();
-      requestAnimationFrame(() => scene.refresh());
-      setTimeout(() => scene.refresh(), 60);
-      window.addEventListener("resize", onResize);
-    }
   }
 
   function installSettings(container) {
