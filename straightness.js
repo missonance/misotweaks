@@ -3,9 +3,10 @@
  * position and rotation (heading / pitch / roll, plus the raw quaternion) and a visual indicator of how
  * "straight" the car is: how close its heading is to an axis (every 90 deg) and how level it sits.
  *
- * It also draws two lines out of the front of the car in the world: a WHITE line along the car's own
- * heading, and a GREEN line along the nearest perfectly-straight axis. When the car is straight the two
- * overlap. The lines use window.__misoCarKit.THREE and the scene handed in by window.StraightMeter.scene.
+ * It also draws three lines out of the car in the world: a WHITE line along the car's own heading, a GREEN
+ * line along the nearest perfectly-straight axis (when the car is straight the two overlap), and a RED line
+ * along the direction the car is actually moving, with the live speed (3 decimals) printed next to it.
+ * The lines use window.__misoCarKit.THREE and the camera handed in by window.StraightMeter.scene.
  *
  * Locked like the map optimizer: it stays hidden until a run finishes in exactly 4.000 s (4000 frames),
  * which calls window.StraightMeter.finished(4000); the unlock lasts until the tab is reloaded.
@@ -29,7 +30,7 @@
     // Forward lines: short world length, how far above the car they sit, and their fixed screen width
     // in pixels (drawn as 2D trails, like BruteForce's 4px car trails).
     const LINE_LEN = 5, LINE_LIFT = 0.5, LINE_PX = 4;
-    const COL_GREEN = 0x46d17a, COL_WHITE = 0xffffff;
+    const COL_GREEN = 0x46d17a, COL_WHITE = 0xffffff, COL_RED = 0xff4d4d;
     // ----------------------------------------------------------------------
 
     const isOn = () => { try { return localStorage.getItem(ON_KEY) === "true"; } catch (e) { return false; } };
@@ -215,7 +216,7 @@
 
         const off = d.offset, a = Math.abs(off);
         setStatusClass(a <= ALIGN_TOL ? null : a <= 5 ? "mts-warn" : "mts-bad");
-        els.tag.textContent = "off " + fdeg(off);
+        els.tag.textContent = a <= ALIGN_TOL ? "STRAIGHT" : "off " + fdeg(off);
 
         // Off-axis bar: green centre line is a perfect axis; the white marker is the car's heading.
         const frac = clamp1(off / YAW_RANGE);
@@ -227,7 +228,7 @@
         els.dot.style.top = (50 - ry * 50) + "%";
         els.dot.style.background = (Math.abs(d.pitch) <= ALIGN_TOL && Math.abs(d.roll) <= ALIGN_TOL) ? hex(COL_GREEN) : "#fff";
 
-        els.off.textContent = "off axis " + fdeg(off);
+        els.off.textContent = a <= ALIGN_TOL ? "straight" : "off axis " + fdeg(off);
 
         els.yaw.textContent = fdeg(d.yaw);
         els.pitch.textContent = fdeg(d.pitch);
@@ -243,6 +244,8 @@
     // The 3D endpoints are projected to the screen with the game camera, then stroked as 4px lines on a
     // transparent overlay canvas, so they keep a constant pixel width like BruteForce's car trails.
     let camera3 = null, gameCanvas = null, lineCanvas = null, lctx = null;
+    // For the red movement line: last sampled position and the last significant travel direction (xz).
+    let lastMovePos = null, moveDir = null;
 
     function setScene(scene, camera, canvas) {
         if (camera) camera3 = camera;
@@ -261,7 +264,10 @@
         if (lineCanvas.parentNode !== parent) parent.appendChild(lineCanvas);
     }
 
-    function hideLines() { if (lctx && lineCanvas) lctx.clearRect(0, 0, lineCanvas.width, lineCanvas.height); }
+    function hideLines() {
+        if (lctx && lineCanvas) lctx.clearRect(0, 0, lineCanvas.width, lineCanvas.height);
+        lastMovePos = null; moveDir = null;   // forget travel history so the next run starts clean
+    }
 
     function drawLines(state) {
         const K = window.__misoCarKit;
@@ -286,17 +292,42 @@
         const o = new T.Vector3(state.position.x, state.position.y + LINE_LIFT, state.position.z);
         const pW = o.clone().addScaledVector(fwd, LINE_LEN);
         const pG = o.clone().addScaledVector(ideal, LINE_LEN);
+
+        // Red movement line: direction the car is actually travelling, from frame-to-frame xz motion.
+        const spd = Math.abs(state.speedKmh || 0);
+        if (lastMovePos && spd > 0.0005) {   // refresh the heading only while genuinely moving (avoids parked jitter)
+            const dx = state.position.x - lastMovePos.x, dz = state.position.z - lastMovePos.z;
+            const m = Math.hypot(dx, dz);
+            if (m > 1e-9 && m < 50) moveDir = { x: dx / m, z: dz / m };   // ignore no-op frames and teleports
+        }
+        lastMovePos = { x: state.position.x, z: state.position.z };
+        // Once a travel direction is known, keep the line shown at any speed (down to 0.001 and even stopped).
+        const pR = moveDir
+            ? o.clone().addScaledVector(new T.Vector3(moveDir.x, 0, moveDir.z), LINE_LEN) : null;
+
         const rect = gameCanvas.getBoundingClientRect();
         const proj = (p) => {
             const v = p.clone().project(camera3);
             if (v.z < -1 || v.z > 1) return null;           // behind the camera / beyond the frustum
             return { x: rect.left + (v.x * 0.5 + 0.5) * rect.width, y: rect.top + (-v.y * 0.5 + 0.5) * rect.height };
         };
-        const so = proj(o), sw = proj(pW), sg = proj(pG);
+        const so = proj(o), sw = proj(pW), sg = proj(pG), sr = pR ? proj(pR) : null;
         lctx.lineWidth = LINE_PX; lctx.lineCap = "round"; lctx.lineJoin = "round";
         const seg = (a, b, color) => { if (!a || !b) return; lctx.strokeStyle = color; lctx.beginPath(); lctx.moveTo(a.x, a.y); lctx.lineTo(b.x, b.y); lctx.stroke(); };
         seg(so, sw, "#fff");            // the car's own heading
-        seg(so, sg, hex(COL_GREEN));   // the perfectly-straight axis, drawn on top
+        seg(so, sg, hex(COL_GREEN));   // the perfectly-straight axis
+        seg(so, sr, hex(COL_RED));     // the direction of travel, drawn on top
+
+        // Speed readout (3 decimals) printed next to the red movement line.
+        if (sr) {
+            const label = spd.toFixed(3) + " km/h";
+            lctx.font = "italic 14px ForcedSquare, Arial, sans-serif";
+            lctx.textBaseline = "middle"; lctx.textAlign = "left";
+            lctx.lineWidth = 3; lctx.lineJoin = "round"; lctx.strokeStyle = "rgba(0,0,0,0.8)";
+            lctx.strokeText(label, sr.x + 7, sr.y);
+            lctx.fillStyle = hex(COL_RED);
+            lctx.fillText(label, sr.x + 7, sr.y);
+        }
     }
 
     // ---- Per-frame hook (called by the race scene) -------------------------

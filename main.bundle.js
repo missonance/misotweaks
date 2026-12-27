@@ -39412,6 +39412,8 @@ window.polytrackModConfiguration = {
             window.__misoClipStore && window.__misoClipStore.installSettings(C.get(this, ks, "f"));
             if (window.__misoStopwatch) C.get(this, ms, "m", Ds).call(this, "Green timer"), window.__misoStopwatch.installSettings(C.get(this, ks, "f"));
             if (window.StraightMeter && window.StraightMeter.unlocked) C.get(this, ms, "m", Ds).call(this, "Straightness meter"), window.StraightMeter.installSettings(C.get(this, ks, "f"));
+            if (window.__misoHotbar && window.__misoHotbar.installSettings) C.get(this, ms, "m", Ds).call(this, "Editor hotbar"), window.__misoHotbar.installSettings(C.get(this, ks, "f"));
+            if (window.__misoLobbyMusic && window.__misoLobbyMusic.installSettings) C.get(this, ms, "m", Ds).call(this, "Lobby music"), window.__misoLobbyMusic.installSettings(C.get(this, ks, "f"));
             C.get(this, ms, "m", Ds).call(this, "Medals");
             (() => {
                 const _container = C.get(this, ks, "f");
@@ -41433,7 +41435,7 @@ window.polytrackModConfiguration = {
             t.href = "https://kodub.com", t.target = "_blank", t.textContent = "https://kodub.com", 
             C.get(this, Mc, "f").appendChild(t);
             const n = document.createElement("a");
-            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 8.1.0, polytrack 0.6.3", 
+            n.href = "https://www.kodub.com", n.target = "_blank", n.textContent = "misotweaks 9.0.1, polytrack 0.6.3",
             C.get(this, Mc, "f").appendChild(n);
         }, qc = function() {
             C.get(this, zc, "f")?.classList.add("hidden"), C.get(this, Nc, "f").classList.add("hidden");

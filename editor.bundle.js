@@ -1886,6 +1886,13 @@
                         });
                         this.__editorTrailGroup = null;
                     }
+                    if (this.__mtUnderlay) {
+                        get(this, editor_renderer, "f").scene.remove(this.__mtUnderlay);
+                        (this.__mtUnderlay.userData.__mats || []).forEach(m => { try { m.dispose(); } catch (e) {} });
+                        this.__mtUnderlay = null;
+                    }
+                    this.__mtRefMode = !1;
+                    window.__misoHotbar && window.__misoHotbar.onEditorExit && window.__misoHotbar.onEditorExit();
                     set(this, editor_isSaved, !0, "f"),
                     get(this, Ft, "m", setTrackName).call(this, null),
                     t(),
@@ -2852,6 +2859,286 @@
                     // The same steps as the editor's own box delete: undo entry, sound, refresh.
                     commit: r => { r.length > 0 && (get(this, editor_undoStack, "f").push({ removed: r, added: [] }), get(this, editor_redoStack, "f").length = 0, get(this, editor_undoButton, "f").disabled = 0 == get(this, editor_undoStack, "f").length, get(this, editor_redoButton, "f").disabled = 0 == get(this, editor_redoStack, "f").length), get(this, Ft, "m", playEditSound).call(this), get(this, Ft, "m", refreshTrackAfterEdit).call(this) }
                 });
+                const __mtBuildUnderlay = (_loader, _opacity, _offset) => {
+                    if (typeof _loader !== "function") return Promise.resolve({ ok: !1, parts: 0 });
+                    const _op = (typeof _opacity === "number" && _opacity > 0) ? Math.min(.95, _opacity) : .35;
+                    const _off = _offset || { x: 0, y: 0, z: 0 };
+                    const _scene = get(this, editor_renderer, "f").scene, _reg = get(this, editor_partRegistry, "f"), _ps = Track.A.partSize;
+                    const _removeOld = () => { const _o = this.__mtUnderlay; if (_o) { _scene.remove(_o); (_o.userData.__mats || []).forEach((_mm) => { try { _mm.dispose(); } catch (_e) {} }); this.__mtUnderlay = null; } };
+                    return _loader().then((_data) => {
+                        let _np = null; try { if (typeof _data.numberOfParts === "number") _np = _data.numberOfParts; } catch (_e) {}
+                        if (_np != null && _np > 2e4) return { ok: !1, parts: _np, tooLarge: !0 };
+                        _removeOld();
+                        let _envCol = TrackPartColorId.Summer;
+                        try { const _env = _data.environment; _envCol = _env == TrackEnvironment.Winter ? TrackPartColorId.Winter : _env == TrackEnvironment.Desert ? TrackPartColorId.Desert : TrackPartColorId.Summer; } catch (_e) {}
+                        const _grp = new THREE.Group(); _grp.name = "mtUnderlay"; const _mats = [], _tmplCache = new Map();
+                        const _mkTmpl = (_pid, _col) => {
+                            const _key = _pid + "|" + _col; if (_tmplCache.has(_key)) return _tmplCache.get(_key);
+                            let _tmpl = null;
+                            try {
+                                const _pd = _reg.getPart(_pid);
+                                const _use = (_col != null && _pd.colors.has(_col)) ? _col : (_pd.colors.has(_envCol) ? _envCol : null);
+                                const _src = _use != null ? _pd.colors.get(_use) : _pd.colors.values().next().value;
+                                if (_src) {
+                                    _tmpl = _src.clone();
+                                    const _cloneMat = (_mm) => { const _cc = _mm.clone(); _cc.transparent = !0; _cc.opacity = _op; _cc.depthWrite = !1; _mats.push(_cc); return _cc; };
+                                    _tmpl.material = Array.isArray(_tmpl.material) ? _tmpl.material.map(_cloneMat) : _cloneMat(_tmpl.material);
+                                }
+                            } catch (_e) {}
+                            _tmplCache.set(_key, _tmpl); return _tmpl;
+                        };
+                        _data.forEachPart((_x, _y, _z, _pid, _rot, _axis, _col) => {
+                            const _tmpl = _mkTmpl(_pid, _col); if (null == _tmpl) return;
+                            const _m = _tmpl.clone(); _m.raycast = function () {};
+                            _m.quaternion.copy(TrackPartTransform.rotationAndAxisToQuaternion(_rot, _axis));
+                            _m.position.set(_x * _ps, _y * _ps, _z * _ps);
+                            _grp.add(_m);
+                        });
+                        _grp.userData.__mats = _mats;
+                        _grp.userData.__off = { x: _off.x | 0, y: _off.y | 0, z: _off.z | 0 };
+                        _grp.position.set((_off.x | 0) * _ps, (_off.y | 0) * _ps, (_off.z | 0) * _ps);
+                        _grp.renderOrder = -2; _grp.raycast = function () {};
+                        _scene.add(_grp); this.__mtUnderlay = _grp;
+                        return { ok: !0, parts: _grp.children.length };
+                    }).catch(() => ({ ok: !1, parts: 0 }));
+                };
+                window.__misoHotbar && window.__misoHotbar.editor && window.__misoHotbar.editor({
+                    container: () => get(this, editor_containerElement, "f"),
+                    click: () => get(this, editor_audioManager, "f").playUIClick(),
+                    // Snapshot the current selection: either the active placement (a copied/cut chunk) or the
+                    // selected single part, keeping its colour and rotation axis.
+                    capture: () => {
+                        const _ap = get(this, editor_activePlacement, "f");
+                        if (null != _ap && _ap.parts && _ap.parts.length)
+                            return { type: "chunk", parts: _ap.parts.map((_p) => ({ id: _p.id, offset: { x: _p.offset.x, y: _p.offset.y, z: _p.offset.z }, rotation: _p.rotation, rotationAxis: _p.rotationAxis, color: _p.color, checkpointOrder: _p.checkpointOrder ?? null })) };
+                        const _i = get(this, editor_selectedPartIndex, "f"), _es = get(this, editor_partEntries, "f");
+                        if (null != _i && _i >= 0 && _i < _es.length && null != _es[_i].id)
+                            return { type: "part", id: _es[_i].id, color: get(this, Ft, "m", getEffectiveColor).call(this), rotation: get(this, editor_currentRotation, "f"), rotationAxis: get(this, editor_currentAxis, "f") };
+                        return null;
+                    },
+                    // Apply a stored slot back to the editor.
+                    apply: (_d) => {
+                        if (null == _d) return !1;
+                        if ("part" === _d.type) {
+                            const _es = get(this, editor_partEntries, "f");
+                            let _f = -1;
+                            for (let _k = 0; _k < _es.length; _k++) if (_es[_k].id === _d.id) { _f = _k; break; }
+                            if (_f < 0) return !1;
+                            null != _d.color && set(this, editor_selectedColor, _d.color, "f");
+                            get(this, Ft, "m", selectPart).call(this, _f);
+                            set(this, editor_currentRotation, (_d.rotation | 0), "f");
+                            get(this, editor_sideToolbar, "f").rotation = get(this, editor_currentRotation, "f");
+                            null != _d.rotationAxis && (set(this, editor_currentAxis, _d.rotationAxis, "f"), get(this, editor_sideToolbar, "f").rotationAxis = get(this, editor_currentAxis, "f"));
+                            get(this, Ft, "m", rebuildPreviewMesh).call(this);
+                            get(this, Ft, "m", recalcMinYOffset).call(this);
+                            return !0;
+                        }
+                        if ("chunk" === _d.type && _d.parts && _d.parts.length) {
+                            const _b = [];
+                            for (const _t of _d.parts)
+                                get(this, editor_partRegistry, "f").getPart(_t.id).configuration.tiles.rotated(_t.rotation, _t.rotationAxis).forEach((_e, _n, _i) => { _b.push([_e + _t.offset.x, _n + _t.offset.y, _i + _t.offset.z]); });
+                            set(this, editor_clipboard, { parts: _d.parts.map((_p) => ({ id: _p.id, offset: { x: _p.offset.x, y: _p.offset.y, z: _p.offset.z }, rotation: _p.rotation, rotationAxis: _p.rotationAxis, color: _p.color, checkpointOrder: _p.checkpointOrder ?? null })), tiles: new dt.A(_b) }, "f");
+                            get(this, editor_pasteButton, "f").disabled = !1;
+                            get(this, Ft, "m", activatePaste).call(this);
+                            return !0;
+                        }
+                        return !1;
+                    },
+                    // A thumbnail data URL for a part id (used to draw filled slots).
+                    thumb: (_id) => { try { const _p = get(this, editor_partRegistry, "f").getPart(_id), _m = _p.colors.get(TrackPartColorId.Summer) || _p.colors.values().next().value; return _m ? renderPartThumbnail(_m) : Promise.resolve(null); } catch (_e) { return Promise.resolve(null); } },
+                    // A thumbnail data URL for a whole copied/cut chunk (each part at its offset/orientation/colour).
+                    chunkThumb: (_parts) => {
+                        const _run = () => new Promise((_res) => {
+                            try {
+                                if (null == thumbnailRenderer || null == thumbnailCamera || null == thumbnailScene) {
+                                    const _cv = document.createElement("canvas"); _cv.width = 128; _cv.height = 128;
+                                    thumbnailRenderer = new Bt.WebGLRenderer({ canvas: _cv, alpha: !0, preserveDrawingBuffer: !0, antialias: !0 });
+                                    thumbnailRenderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+                                    thumbnailScene = new THREE.Scene;
+                                    thumbnailCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, .5, RenderManager.maxViewDistance);
+                                    thumbnailCamera.position.set(1e3, 1e3, 1e3); thumbnailCamera.lookAt(0, 0, 0);
+                                    thumbnailScene.add(thumbnailCamera);
+                                    const _dl = new THREE.DirectionalLight(16777215, 4.7); _dl.position.set(8, 10, 10); thumbnailScene.add(_dl);
+                                }
+                                const _reg = get(this, editor_partRegistry, "f"), _grp = new THREE.Group();
+                                let _envCol = TrackPartColorId.Summer;
+                                try { const _env = get(this, editor_track, "f").environment; _envCol = _env == TrackEnvironment.Winter ? TrackPartColorId.Winter : _env == TrackEnvironment.Desert ? TrackPartColorId.Desert : TrackPartColorId.Summer; } catch (_e) {}
+                                for (const _p of (_parts || [])) {
+                                    const _pd = _reg.getPart(_p.id); if (null == _pd) continue;
+                                    const _col = (null != _p.color && _pd.colors.has(_p.color)) ? _p.color : _envCol;
+                                    const _src = _pd.colors.get(_col) || _pd.colors.get(_envCol) || _pd.colors.values().next().value;
+                                    if (null == _src) continue;
+                                    const _m = _src.clone();
+                                    _m.quaternion.copy(TrackPartTransform.rotationAndAxisToQuaternion(_p.rotation, _p.rotationAxis));
+                                    _m.position.set(_p.offset.x * Track.A.partSize, _p.offset.y * Track.A.partSize, _p.offset.z * Track.A.partSize);
+                                    _grp.add(_m);
+                                }
+                                if (!_grp.children.length) { _res(null); return; }
+                                const _sph = (new THREE.Box3).setFromObject(_grp).getBoundingSphere(new THREE.Sphere);
+                                if (null == _sph || !isFinite(_sph.radius) || _sph.radius <= 0) { _res(null); return; }
+                                thumbnailCamera.zoom = 1 / _sph.radius * .9;
+                                thumbnailCamera.position.copy(_sph.center); thumbnailCamera.position.addScalar(1e3);
+                                thumbnailCamera.updateProjectionMatrix();
+                                thumbnailRenderer.clear();
+                                thumbnailScene.add(_grp);
+                                thumbnailRenderer.render(thumbnailScene, thumbnailCamera);
+                                thumbnailScene.remove(_grp);
+                                _res(thumbnailRenderer.domElement.toDataURL());
+                            } catch (_e) { _res(null); }
+                        });
+                        return (async () => { for (; null != thumbnailPending; ) { try { await thumbnailPending; } catch (_e) {} } const _w = _run(); thumbnailPending = _w; try { return await _w; } finally { thumbnailPending = null; } })();
+                    },
+                    // The right-hand part palette column, for mounting the search box at its top.
+                    paletteContainer: () => get(this, editor_partPanelContainer, "f"),
+                    // The parts list (with readable names) + an id-based selector, for the part-search palette.
+                    parts: () => get(this, editor_partEntries, "f").map((_e) => ({ id: _e.id, name: Part[_e.id] || String(_e.id), category: _e.category, isCheckpoint: _e.isCheckpoint, isStart: _e.isStart })),
+                    selectById: (_id) => {
+                        const _es = get(this, editor_partEntries, "f");
+                        for (let _k = 0; _k < _es.length; _k++) if (_es[_k].id === _id) {
+                            get(this, Ft, "m", selectPart).call(this, _k);
+                            get(this, Ft, "m", rebuildPreviewMesh).call(this);
+                            get(this, Ft, "m", recalcMinYOffset).call(this);
+                            return !0;
+                        }
+                        return !1;
+                    },
+                    // Suppress editor keyboard shortcuts while the search box is focused (mirrors the editor's own text inputs).
+                    setTyping: (_b) => set(this, editor_isTyping, !!_b, "f"),
+                    // Mirror the current copied/cut selection across an axis and arm it for pasting.
+                    // _axis: "x" | "y" | "z" (world axis to flip). Chiral parts (Left/Right variants) are swapped
+                    // and each part's orientation is found by a geometric best-fit of its reflected mesh; parts that
+                    // can't be matched are returned in `flagged`. Returns { ok, total, flagged:[readable names] }.
+                    mirror: (_axis) => {
+                        const _src = get(this, editor_activePlacement, "f") || get(this, editor_clipboard, "f");
+                        if (null == _src || !_src.parts || !_src.parts.length) return { ok: !1, total: 0, flagged: [] };
+                        const _ax = ("y" === _axis) ? "y" : ("z" === _axis) ? "z" : "x";
+                        const _reg = get(this, editor_partRegistry, "f"), _ps = Track.A.partSize, _res = _ps / 10;
+                        const _reflCell = (_c) => "x" === _ax ? [-_c[0] - 1, _c[1], _c[2]] : "y" === _ax ? [_c[0], -_c[1] - 1, _c[2]] : [_c[0], _c[1], -_c[2] - 1];
+                        const _geoCache = new Map();
+                        const _basePts = (_id) => {
+                            if (_geoCache.has(_id)) return _geoCache.get(_id);
+                            let _pts = null;
+                            try {
+                                const _pd = _reg.getPart(_id);
+                                let _mesh = null;
+                                for (const _m of _pd.colors.values()) if (_m && _m.geometry && _m.geometry.attributes && _m.geometry.attributes.position) { _mesh = _m; break; }
+                                if (_mesh) {
+                                    const _pos = _mesh.geometry.attributes.position, _seen = new Set(), _out = [];
+                                    for (let _k = 0; _k < _pos.count; _k++) {
+                                        const _x = _pos.getX(_k), _y = _pos.getY(_k), _z = _pos.getZ(_k);
+                                        const _key = Math.round(_x / _res) + "," + Math.round(_y / _res) + "," + Math.round(_z / _res);
+                                        if (!_seen.has(_key)) { _seen.add(_key); _out.push(_x, _y, _z); }
+                                    }
+                                    _pts = new Float32Array(_out);
+                                }
+                            } catch (_e) {}
+                            _geoCache.set(_id, _pts);
+                            return _pts;
+                        };
+                        const _voxset = (_pts, _quat, _reflect) => {
+                            if (null == _pts || !_pts.length) return null;
+                            const _v = new THREE.Vector3(), _t = new Float32Array(_pts.length);
+                            let _mnx = 1 / 0, _mny = 1 / 0, _mnz = 1 / 0, _mxx = -1 / 0, _mxy = -1 / 0, _mxz = -1 / 0;
+                            for (let _k = 0; _k < _pts.length; _k += 3) {
+                                _v.set(_pts[_k], _pts[_k + 1], _pts[_k + 2]).applyQuaternion(_quat);
+                                if (_reflect) { "x" === _ax ? _v.x = -_v.x : "y" === _ax ? _v.y = -_v.y : _v.z = -_v.z; }
+                                _t[_k] = _v.x; _t[_k + 1] = _v.y; _t[_k + 2] = _v.z;
+                                _v.x < _mnx && (_mnx = _v.x); _v.x > _mxx && (_mxx = _v.x);
+                                _v.y < _mny && (_mny = _v.y); _v.y > _mxy && (_mxy = _v.y);
+                                _v.z < _mnz && (_mnz = _v.z); _v.z > _mxz && (_mxz = _v.z);
+                            }
+                            const _cx = (_mnx + _mxx) / 2, _cy = (_mny + _mxy) / 2, _cz = (_mnz + _mxz) / 2, _set = new Set();
+                            for (let _k = 0; _k < _t.length; _k += 3)
+                                _set.add(Math.round((_t[_k] - _cx) / _res) + "," + Math.round((_t[_k + 1] - _cy) / _res) + "," + Math.round((_t[_k + 2] - _cz) / _res));
+                            return _set;
+                        };
+                        const _iou = (_a, _b) => {
+                            if (null == _a || null == _b || !_a.size || !_b.size) return 0;
+                            let _i = 0; for (const _k of _a) _b.has(_k) && _i++;
+                            return _i / (_a.size + _b.size - _i);
+                        };
+                        const _mirrorId = (_id) => {
+                            const _nm = Part[_id];
+                            if ("string" != typeof _nm) return null;
+                            let _sw = _nm.indexOf("Left") >= 0 ? _nm.replace("Left", "Right") : _nm.indexOf("Right") >= 0 ? _nm.replace("Right", "Left") : null;
+                            if (null == _sw) return null;
+                            const _sid = Part[_sw];
+                            return "number" == typeof _sid ? _sid : null;
+                        };
+                        const _axEnum = [TrackPartRotationAxis.YPositive, TrackPartRotationAxis.YNegative, TrackPartRotationAxis.XPositive, TrackPartRotationAxis.XNegative, TrackPartRotationAxis.ZPositive, TrackPartRotationAxis.ZNegative];
+                        const _minC = (_arr, _i) => _arr.reduce((_m, _c) => Math.min(_m, _c[_i]), 1 / 0);
+                        const _newParts = [], _flagged = [];
+                        for (const _p of _src.parts) {
+                            const _srcPts = _basePts(_p.id);
+                            const _target = _srcPts ? _voxset(_srcPts, TrackPartTransform.rotationAndAxisToQuaternion(_p.rotation, _p.rotationAxis), !0) : null;
+                            const _occ = [];
+                            _reg.getPart(_p.id).configuration.tiles.rotated(_p.rotation, _p.rotationAxis).forEach((_x, _y, _z) => { _occ.push(_reflCell([_x + _p.offset.x, _y + _p.offset.y, _z + _p.offset.z])); });
+                            const _cands = [_p.id], _mid = _mirrorId(_p.id);
+                            null != _mid && _cands.push(_mid);
+                            let _best = null;
+                            if (null != _target) for (const _cid of _cands) {
+                                const _cpts = _basePts(_cid); if (null == _cpts) continue;
+                                for (const _ca of _axEnum) for (let _cr = 0; _cr < 4; _cr++) {
+                                    const _s = _iou(_target, _voxset(_cpts, TrackPartTransform.rotationAndAxisToQuaternion(_cr, _ca), !1));
+                                    (null == _best || _s > _best.s) && (_best = { s: _s, cid: _cid, cr: _cr, ca: _ca });
+                                }
+                            }
+                            let _cid, _cr, _ca, _score;
+                            null != _best && _best.s > 0 ? (_cid = _best.cid, _cr = _best.cr, _ca = _best.ca, _score = _best.s) : (_cid = _p.id, _cr = _p.rotation, _ca = _p.rotationAxis, _score = 0);
+                            const _cbase = [];
+                            _reg.getPart(_cid).configuration.tiles.rotated(_cr, _ca).forEach((_x, _y, _z) => { _cbase.push([_x, _y, _z]); });
+                            const _ox = _occ.length ? _minC(_occ, 0) - _minC(_cbase, 0) : 0, _oy = _occ.length ? _minC(_occ, 1) - _minC(_cbase, 1) : 0, _oz = _occ.length ? _minC(_occ, 2) - _minC(_cbase, 2) : 0;
+                            const _occSet = new Set(_occ.map((_c) => _c.join(",")));
+                            let _fpOk = _cbase.length === _occ.length;
+                            if (_fpOk) for (const _c of _cbase) if (!_occSet.has((_c[0] + _ox) + "," + (_c[1] + _oy) + "," + (_c[2] + _oz))) { _fpOk = !1; break; }
+                            if (_score < .85 || !_fpOk) { const _n = Part[_p.id]; _flagged.push("string" == typeof _n ? _n : String(_p.id)); }
+                            _newParts.push({ id: _cid, offset: { x: _ox, y: _oy, z: _oz }, rotation: _cr, rotationAxis: _ca, color: _p.color, checkpointOrder: _p.checkpointOrder ?? null });
+                        }
+                        const _tiles = [];
+                        _src.tiles.forEach((_x, _y, _z) => { _tiles.push(_reflCell([_x, _y, _z])); });
+                        set(this, editor_clipboard, { parts: _newParts, tiles: new dt.A(_tiles) }, "f");
+                        get(this, editor_pasteButton, "f").disabled = !1;
+                        get(this, Ft, "m", activatePaste).call(this);
+                        return { ok: !0, total: _newParts.length, flagged: _flagged };
+                    },
+                    // Reference underlay: a dimmed, non-interactive ghost of another saved track rendered in the editor scene.
+                    listTracks: () => {
+                        const _ctm = get(this, editor_customTrackManager, "f"), _out = [];
+                        try { _ctm.forEachTrack((_id, _meta, _cat) => { _out.push({ id: _id, name: (_meta && _meta.name) || _id, author: (_meta && _meta.author) || "", category: _cat }); }); } catch (_e) {}
+                        return _out;
+                    },
+                    showUnderlay: (_id, _opacity, _offset) => {
+                        const _ctm = get(this, editor_customTrackManager, "f"); let _loader = null;
+                        try { _ctm.forEachTrack((_tid, _m, _c, _load) => { if (_tid === _id) _loader = _load; }); } catch (_e) {}
+                        if (null == _loader) return Promise.resolve({ ok: !1, parts: 0 });
+                        return __mtBuildUnderlay(_loader, _opacity, _offset);
+                    },
+                    // Load the ghost directly from the loader the native track browser handed us.
+                    showUnderlayFromLoader: (_loader, _opacity, _offset) => __mtBuildUnderlay(_loader, _opacity, _offset),
+                    // Open the editor's own Load/track-browser dialog in "reference mode" (the pick becomes a ghost, not the edited track).
+                    openRefPicker: () => { this.__mtRefMode = !0; get(this, editor_exportUI, "f").show(); get(this, editor_containerElement, "f").className = "hidden"; return !0; },
+                    nudgeUnderlay: (_dx, _dy, _dz) => {
+                        const _o = this.__mtUnderlay; if (!_o) return null;
+                        const _ps = Track.A.partSize, _f = _o.userData.__off || { x: 0, y: 0, z: 0 };
+                        _f.x += (_dx | 0); _f.y += (_dy | 0); _f.z += (_dz | 0);
+                        _o.userData.__off = _f; _o.position.set(_f.x * _ps, _f.y * _ps, _f.z * _ps);
+                        return { x: _f.x, y: _f.y, z: _f.z };
+                    },
+                    getUnderlayOffset: () => { const _o = this.__mtUnderlay; return _o ? (_o.userData.__off || { x: 0, y: 0, z: 0 }) : null; },
+                    hideUnderlay: () => {
+                        const _o = this.__mtUnderlay; if (!_o) return !1;
+                        get(this, editor_renderer, "f").scene.remove(_o);
+                        (_o.userData.__mats || []).forEach((_mm) => { try { _mm.dispose(); } catch (_e) {} });
+                        this.__mtUnderlay = null; return !0;
+                    },
+                    setUnderlayOpacity: (_op) => {
+                        const _o = this.__mtUnderlay; if (!_o) return !1;
+                        const _v = Math.min(.95, Math.max(.05, _op));
+                        (_o.userData.__mats || []).forEach((_mm) => { _mm.opacity = _v; });
+                        return !0;
+                    },
+                    underlayActive: () => !!this.__mtUnderlay
+                });
                 const y = document.createElement("button");
                 y.className = "button",
                 y.innerHTML = '<img class="button-icon" src="images/random.svg"> ',
@@ -3197,6 +3484,13 @@
                     get(this, editor_exportUI, "f").hide()
                 }
                 ),( (t, e, n) => {
+                    if (this.__mtRefMode) {
+                        this.__mtRefMode = !1;
+                        get(this, editor_exportUI, "f").hide();
+                        get(this, editor_containerElement, "f").className = "editor-ui";
+                        window.__misoHotbar && window.__misoHotbar.onRefPicked && window.__misoHotbar.onRefPicked(t, n);
+                        return;
+                    }
                     get(this, editor_exportUI, "f").hide(),
                     set(this, editor_isTyping, !0, "f"),
                     set(this, editor_loadingScreen, new LoadingScreenUI(!0), "f"),
