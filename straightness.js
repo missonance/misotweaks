@@ -215,7 +215,7 @@
 
         const off = d.offset, a = Math.abs(off);
         setStatusClass(a <= ALIGN_TOL ? null : a <= 5 ? "mts-warn" : "mts-bad");
-        els.tag.textContent = "off " + fdeg(off);
+        els.tag.textContent = a <= ALIGN_TOL ? "STRAIGHT" : "off " + fdeg(off);
 
         // Off-axis bar: green centre line is a perfect axis; the white marker is the car's heading.
         const frac = clamp1(off / YAW_RANGE);
@@ -227,7 +227,7 @@
         els.dot.style.top = (50 - ry * 50) + "%";
         els.dot.style.background = (Math.abs(d.pitch) <= ALIGN_TOL && Math.abs(d.roll) <= ALIGN_TOL) ? hex(COL_GREEN) : "#fff";
 
-        els.off.textContent = "off axis " + fdeg(off);
+        els.off.textContent = a <= ALIGN_TOL ? "straight" : "off axis " + fdeg(off);
 
         els.yaw.textContent = fdeg(d.yaw);
         els.pitch.textContent = fdeg(d.pitch);
