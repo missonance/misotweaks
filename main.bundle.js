@@ -5121,7 +5121,7 @@ window.polytrackModConfiguration = {
                         i.get(this, _, "f").lightDirection = i.get(this, I, "f").clone().negate().normalize(), 
                         i.get(this, _, "f").update();
                     }
-                    i.get(this, y, "m", N).call(this), i.get(this, y, "m", G).call(this), i.get(this, k, "f").render(i.get(this, T, "f"), i.get(this, M, "f")); window.__misoOptimizer && window.__misoOptimizer.rendered(i.get(this, k, "f"), i.get(this, T, "f"), i.get(this, M, "f")); window.StraightMeter && window.StraightMeter.scene && window.StraightMeter.scene(i.get(this, T, "f"), i.get(this, M, "f"), i.get(this, k, "f").domElement);
+                    i.get(this, y, "m", N).call(this), i.get(this, y, "m", G).call(this), i.get(this, k, "f").render(i.get(this, T, "f"), i.get(this, M, "f")); window.__misoOptimizer && window.__misoOptimizer.rendered(i.get(this, k, "f"), i.get(this, T, "f"), i.get(this, M, "f"));
                 }
                 addMaterial(e) {
                     const t = Array.isArray(e) ? e : [ e ];
@@ -31562,7 +31562,7 @@ window.polytrackModConfiguration = {
             }), s.addFinishCallback(e => {
                 const t = e.getTime();
                 window.GhostDelta && window.GhostDelta.onFinish(e.getSpeedKmh(), C.get(this, _r, "m", Za).call(this));
-                window.__misoOnFinish && window.__misoOnFinish(t.numberOfFrames), window.__misoOptimizer && window.__misoOptimizer.finished(t.numberOfFrames), window.StraightMeter && window.StraightMeter.finished(t.numberOfFrames);
+                window.__misoOnFinish && window.__misoOnFinish(t.numberOfFrames), window.__misoOptimizer && window.__misoOptimizer.finished(t.numberOfFrames);
                 const i = e.getRecording(), r = e.getCarStyle();
                 let a;
                 const s = C.get(this, Ua, "f");
@@ -32260,7 +32260,7 @@ window.polytrackModConfiguration = {
                 let a;
                 a = r > 0 ? i / r : 1, C.get(this, ma, "f").isEnabled = C.get(this, Wr, "f").touchEnabled && !C.get(this, _r, "m", Ha).call(this), 
                 C.get(this, ta, "f").update(C.get(this, wa, "f"), e, t && null == C.get(this, ha, "f") && null == C.get(this, da, "f")), 
-                C.get(this, na, "f")?.update(a), window.GhostDelta && window.GhostDelta.tick(C.get(this, wa, "f"), C.get(this, _r, "m", Za).call(this)), window.StraightMeter && window.StraightMeter.tick(C.get(this, wa, "f")), C.get(this, aa, "f").update(C.get(this, wa, "f")), 
+                C.get(this, na, "f")?.update(a), window.GhostDelta && window.GhostDelta.tick(C.get(this, wa, "f"), C.get(this, _r, "m", Za).call(this)), C.get(this, aa, "f").update(C.get(this, wa, "f")), 
                 C.get(this, sa, "f").update(C.get(this, wa, "f")), C.get(this, ra, "f").update(C.get(this, wa, "f")), 
                 C.get(this, ma, "f").setResetCheckpointAvailable(C.get(this, _r, "m", ja).call(this)), 
                 C.get(this, Ga, "f")?.update(), C.get(this, Ir, "f").update(C.get(this, Pr, "f")), 
@@ -39411,7 +39411,6 @@ window.polytrackModConfiguration = {
             })();
             window.__misoClipStore && window.__misoClipStore.installSettings(C.get(this, ks, "f"));
             if (window.__misoStopwatch) C.get(this, ms, "m", Ds).call(this, "Green timer"), window.__misoStopwatch.installSettings(C.get(this, ks, "f"));
-            if (window.StraightMeter && window.StraightMeter.unlocked) C.get(this, ms, "m", Ds).call(this, "Straightness meter"), window.StraightMeter.installSettings(C.get(this, ks, "f"));
             C.get(this, ms, "m", Ds).call(this, "Medals");
             (() => {
                 const _container = C.get(this, ks, "f");
